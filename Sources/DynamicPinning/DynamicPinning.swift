@@ -26,6 +26,9 @@ public final class DynamicPinning {
     #if DEBUG
     /// Store override used by tests so they never touch the real Keychain.
     private static var _testStore: PinsetStore?
+
+    /// Fallback source override used by tests so they never need a real app bundle.
+    private static var _testFallbackSource: FallbackPinsetSource?
     #endif
     
     /// Indicates whether the SDK has been initialized
@@ -95,21 +98,28 @@ public final class DynamicPinning {
             }
             #endif
             
-            _configuration = Configuration(
+            let configuration = Configuration(
                 signingPublicKey: signingPublicKey,
                 pinningServiceURL: pinningServiceURL,
                 domains: domains,
                 includeBackupPins: includeBackupPins
             )
+            _configuration = configuration
             
             // Create the leaf-strict SPKI pinning delegate with configured domains
             let store = makePinsetStore()
             let delegate = PinningSessionDelegate(configuredDomains: domains, store: store)
 
             // Wire persistence and anti-rollback, then prime the delegate with any unexpired
-            // cached pinsets so requests can pin before the network fetch completes.
+            // cached pinsets so requests can pin before the network fetch completes. Domains
+            // with no usable cache are filled from the bundled fallback file before the fetch.
             let lifecycle = PinsetLifecycle(store: store)
             bootstrapCachedPinsets(into: delegate, lifecycle: lifecycle, domains: domains)
+            bootstrapFallbackPinsets(
+                into: delegate,
+                lifecycle: lifecycle,
+                configuration: configuration
+            )
 
             _sessionDelegate = delegate
             _lifecycle = lifecycle
@@ -299,6 +309,68 @@ public final class DynamicPinning {
         }
     }
 
+    /// Loads verified fallback pinsets for configured domains with no usable Keychain set.
+    ///
+    /// The bundled fallback is only a cold-start bridge: a valid Keychain pinset always wins.
+    /// Each fallback JWS is verified with the normal `CryptoService` path (ES256, `exp`,
+    /// `iat` skew and domain), then passed through `PinsetLifecycle` so **Anti-rollback**
+    /// applies to it as well. Any failure leaves the domain unpinned (fail-closed).
+    private static func bootstrapFallbackPinsets(
+        into delegate: PinningSessionDelegate,
+        lifecycle: PinsetLifecycle,
+        configuration: Configuration
+    ) {
+        let source = makeFallbackSource()
+        let cryptoService = CryptoService()
+
+        for domain in configuration.domains {
+            // Keychain wins: never replace a valid cached pinset with bundled data.
+            guard lifecycle.usablePinset(forDomain: domain) == nil else { continue }
+            guard let jws = source.jws(forDomain: domain) else { continue }
+
+            do {
+                let payload = try cryptoService.verifyJWS(
+                    jwsString: jws,
+                    publicKey: configuration.signingPublicKey,
+                    expectedDomain: domain
+                )
+
+                guard !payload.pins.isEmpty else {
+                    NSLog("[DynamicPinning] ⚠️ Empty fallback pinset for \(domain)")
+                    continue
+                }
+
+                let expiresAt = Date(timeIntervalSince1970: TimeInterval(payload.exp))
+                switch lifecycle.accept(
+                    domain: domain,
+                    pins: payload.pins,
+                    iat: payload.iat,
+                    expiresAt: expiresAt
+                ) {
+                case .accepted:
+                    delegate.updatePins(forDomain: domain, pins: payload.pins)
+                    NSLog("[DynamicPinning] ✅ Bootstrapped fallback pinning for: \(domain)")
+
+                case .rejectedStaleIat(let stored, let received):
+                    NSLog("[DynamicPinning] ⚠️ Rejected stale fallback pinset for \(domain): iat \(received) < \(stored)")
+                }
+            } catch {
+                // Fail closed: the domain stays unpinned and requests to it are rejected.
+                NSLog("[DynamicPinning] ⚠️ Rejected fallback pinset for \(domain): \(error)")
+            }
+        }
+    }
+
+    /// Returns the bundled fallback source, or the test override when one is installed.
+    private static func makeFallbackSource() -> FallbackPinsetSource {
+        #if DEBUG
+        if let source = _testFallbackSource {
+            return source
+        }
+        #endif
+        return BundledFallbackPinsetSource()
+    }
+
     /// Returns the Keychain store, or the test override when one is installed.
     private static func makePinsetStore() -> PinsetStore {
         #if DEBUG
@@ -364,6 +436,7 @@ public final class DynamicPinning {
             _lifecycle = nil
             _activeRefreshCount = 0
             _testStore = InMemoryPinsetStore()
+            _testFallbackSource = nil
         }
         UserDefaults.standard.removeObject(forKey: PinsetLifecycle.lastRefreshDefaultsKey)
     }
@@ -372,6 +445,13 @@ public final class DynamicPinning {
     internal static func installStoreForTesting(_ store: PinsetStore) {
         queue.sync(flags: .barrier) {
             _testStore = store
+        }
+    }
+
+    /// Installs a fallback source for tests before `initialize`.
+    internal static func installFallbackSourceForTesting(_ source: FallbackPinsetSource) {
+        queue.sync(flags: .barrier) {
+            _testFallbackSource = source
         }
     }
 
