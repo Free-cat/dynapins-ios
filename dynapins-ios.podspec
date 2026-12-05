@@ -18,7 +18,6 @@ Pod::Spec.new do |s|
   s.source_files = 'Sources/DynamicPinning/**/*.swift'
   
   s.dependency 'JOSESwift', '~> 2.4.0'
-  s.dependency 'TrustKit', '~> 3.0.0'
   
   s.frameworks = 'Foundation', 'Security', 'CryptoKit'
   

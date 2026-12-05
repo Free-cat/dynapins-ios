@@ -110,7 +110,12 @@ public class PinningURLSession {
     /// Mark a request as retried
     private func markAsRetried(_ requestID: String) {
         queue.async(flags: .barrier) { [weak self] in
-            self?.retriedRequests.insert(requestID)
+            guard let self = self else { return }
+            // Bound the tracking set so it cannot grow without limit in a long-lived app.
+            if self.retriedRequests.count >= 1024 {
+                self.retriedRequests.removeAll()
+            }
+            self.retriedRequests.insert(requestID)
         }
     }
     

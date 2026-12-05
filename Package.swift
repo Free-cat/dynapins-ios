@@ -17,14 +17,13 @@ let package = Package(
     ],
     dependencies: [
         .package(url: "https://github.com/airsidemobile/JOSESwift.git", from: "2.4.0"),
-        .package(url: "https://github.com/datatheorem/TrustKit.git", from: "3.0.0")
     ],
     targets: [
         // Targets are the basic building blocks of a package, defining a module or a test suite.
         // Targets can depend on other targets in this package and products from dependencies.
         .target(
             name: "DynamicPinning",
-            dependencies: ["JOSESwift", "TrustKit"]),
+            dependencies: ["JOSESwift"]),
         .testTarget(
             name: "DynamicPinningTests",
             dependencies: ["DynamicPinning"]),

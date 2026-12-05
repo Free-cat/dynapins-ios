@@ -179,15 +179,22 @@ internal final class CryptoService {
         let normalizedExpected = expectedDomain.lowercased()
         let normalizedActual = payload.domain.lowercased()
         
-        // Check exact match or wildcard match
-        let isMatch = normalizedExpected == normalizedActual ||
-                      (normalizedActual.hasPrefix("*.") && 
-                       normalizedExpected.hasSuffix(String(normalizedActual.dropFirst(2))))
-        
-        guard isMatch else {
-            NSLog("[DynamicPinning] Domain mismatch: expected=\(expectedDomain), actual=\(payload.domain)")
-            throw CryptoError.domainMismatch(expected: expectedDomain, actual: payload.domain)
+        // Exact match.
+        if normalizedExpected == normalizedActual { return }
+
+        // Wildcard `*.example.com` matches exactly one extra label, with a dot boundary.
+        if normalizedActual.hasPrefix("*.") {
+            let suffix = String(normalizedActual.dropFirst(2))
+            if !suffix.isEmpty, normalizedExpected.hasSuffix("." + suffix) {
+                let prefix = normalizedExpected.dropLast(suffix.count + 1)
+                if !prefix.isEmpty && !prefix.contains(".") {
+                    return
+                }
+            }
         }
+
+        NSLog("[DynamicPinning] Domain mismatch: expected=\(expectedDomain), actual=\(payload.domain)")
+        throw CryptoError.domainMismatch(expected: expectedDomain, actual: payload.domain)
     }
     
 }
