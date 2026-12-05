@@ -15,7 +15,7 @@ public final class DynamicPinning {
     private static var _configuration: Configuration?
     
     /// Shared URLSession delegate instance (thread-safe)
-    private static var _sessionDelegate: TrustKitURLSessionDelegate?
+    private static var _sessionDelegate: PinningSessionDelegate?
     
     /// Indicates whether the SDK has been initialized
     private static var isInitialized: Bool {
@@ -28,7 +28,7 @@ public final class DynamicPinning {
     }
     
     /// Retrieves the session delegate (thread-safe)
-    private static var sessionDelegate: TrustKitURLSessionDelegate? {
+    private static var sessionDelegate: PinningSessionDelegate? {
         return queue.sync { _sessionDelegate }
     }
     
@@ -37,7 +37,7 @@ public final class DynamicPinning {
     /// Initializes the DynamicPinning SDK with the required configuration.
     ///
     /// This method must be called once before using any other SDK features.
-    /// It will fetch pins for all specified domains asynchronously and configure TrustKit for SSL pinning.
+    /// It will fetch pins for all specified domains asynchronously and configure SPKI pinning.
     ///
     /// **Important**: This method is asynchronous and will not block the calling thread.
     /// Use the completion handler to know when initialization is complete.
@@ -86,17 +86,15 @@ public final class DynamicPinning {
                 includeBackupPins: includeBackupPins
             )
             
-            // Create delegate with configured domains
-            _sessionDelegate = TrustKitURLSessionDelegate(configuredDomains: domains)
+            // Create the leaf-strict SPKI pinning delegate with configured domains
+            _sessionDelegate = PinningSessionDelegate(configuredDomains: domains)
             
             shouldProceed = true
         }
         
         guard shouldProceed else { return }
         
-        // Initialize TrustKit and fetch pins asynchronously
-        TrustKitManager.shared.initialize()
-        
+        // Fetch pins asynchronously; the delegate starts fail-closed until a pinset arrives
         DispatchQueue.global(qos: .userInitiated).async {
             fetchPinsForAllDomains(completion: completion)
         }
@@ -104,7 +102,7 @@ public final class DynamicPinning {
     
     /// Refreshes pins for all configured domains.
     ///
-    /// This method fetches fresh pins from the server and updates TrustKit configuration.
+    /// This method fetches fresh pins from the server and updates the pinning delegate.
     /// Use this when you need to handle certificate rotation without restarting the app.
     ///
     /// **Important**: This allows the app to adapt to certificate changes dynamically,
@@ -135,7 +133,7 @@ public final class DynamicPinning {
         }
     }
     
-    /// Fetches pins for all configured domains and updates TrustKit.
+    /// Fetches pins for all configured domains and updates the pinning delegate.
     /// This is called during initialization and manual refresh.
     @available(iOS 14.0, macOS 10.15, *)
     private static func fetchPinsForAllDomains(completion: ((Int, Int) -> Void)? = nil) {
@@ -170,8 +168,8 @@ public final class DynamicPinning {
                             expectedDomain: domain
                         )
 
-                        // Update TrustKit with pins for this domain
-                        TrustKitManager.shared.updatePins(forDomain: domain, pins: payload.pins)
+                        // Store the verified pinset used by the pinning delegate
+                        sessionDelegate?.updatePins(forDomain: domain, pins: payload.pins)
                         
                         successCount += 1
                         NSLog("[DynamicPinning] ✅ Configured pinning for: \(domain)")
@@ -196,13 +194,13 @@ public final class DynamicPinning {
     /// Returns a URLSession with automatic pin refresh on SSL errors.
     ///
     /// This session automatically handles certificate rotation by:
-    /// 1. Using TrustKit to validate SSL certificates against configured pins
+    /// 1. Validating server certificates against the configured SPKI pins
     /// 2. Detecting SSL validation failures (e.g., when certificates are rotated)
     /// 3. Fetching fresh pins from the server and retrying
     ///
     /// This enables **zero-downtime certificate rotation** without app restart.
     ///
-    /// - Returns: A PinningURLSession configured with TrustKit-based SSL pinning
+    /// - Returns: A PinningURLSession configured with leaf-strict SPKI pinning
     ///
     /// - Precondition: The SDK must be initialized before calling this method.
     ///                 Call `initialize(publicKey:serviceURL:domains:)` first.
@@ -212,7 +210,7 @@ public final class DynamicPinning {
             preconditionFailure("DynamicPinning.session() called before initialize(). You must call initialize(publicKey:serviceURL:domains:) first.")
         }
         
-        // Create URLSession with our TrustKit delegate for explicit SSL validation
+        // Create URLSession with our SPKI pinning delegate for explicit SSL validation
         let config = URLSessionConfiguration.default
         config.timeoutIntervalForRequest = 30
         config.timeoutIntervalForResource = 60

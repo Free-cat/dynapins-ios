@@ -6,7 +6,7 @@ import Foundation
 /// This enables seamless certificate rotation without app restart.
 ///
 /// **How it works**:
-/// 1. URLSession delegate validates certificates using TrustKit
+/// 1. URLSession delegate validates certificates against SPKI pins
 /// 2. If validation fails (pin mismatch), this session detects the error
 /// 3. Pins are refreshed from the server
 /// 4. Request is automatically retried once with updated pins
@@ -44,7 +44,7 @@ public class PinningURLSession {
             }
             
             // Check if this is an SSL authentication challenge failure
-            // When TrustKit delegate cancels authentication, we get NSURLErrorCancelled
+            // When the pinning delegate cancels authentication, we get NSURLErrorCancelled
             if let error = error as NSError?,
                error.domain == NSURLErrorDomain && error.code == NSURLErrorCancelled,
                !self.hasRetried(requestID) {
