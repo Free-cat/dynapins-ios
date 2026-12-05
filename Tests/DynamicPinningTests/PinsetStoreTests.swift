@@ -1,81 +1,86 @@
 @testable import DynamicPinning
 import XCTest
 
-/// Tests for pinset persistence semantics, including that expiry does not delete the marker.
+/// Tests for JWS persistence semantics, including that expiry does not delete the marker.
 final class PinsetStoreTests: XCTestCase {
 
     private let now = Date(timeIntervalSince1970: 1_800_000_000)
 
     func testSaveAndLoadRoundTrip() {
         let store = InMemoryPinsetStore()
-        let expiresAt = now.addingTimeInterval(3_600)
 
-        store.save(
-            domain: "api.example.com",
-            pins: ["leaf-pin", "intermediate-pin"],
-            expiresAt: expiresAt,
-            iat: 1_700_000_000
-        )
+        store.save(domain: "api.example.com", jws: "header.payload.signature")
 
         let pinset = store.load(domain: "api.example.com")
 
         XCTAssertEqual(pinset?.domain, "api.example.com")
-        XCTAssertEqual(pinset?.pins, ["leaf-pin", "intermediate-pin"])
-        XCTAssertEqual(pinset?.expiresAt, expiresAt)
-        XCTAssertEqual(pinset?.iat, 1_700_000_000)
+        XCTAssertEqual(pinset?.jws, "header.payload.signature")
     }
 
     func testSaveReplacesExistingPinset() {
         let store = InMemoryPinsetStore()
 
-        store.save(domain: "api.example.com", pins: ["old"], expiresAt: now, iat: 10)
-        store.save(domain: "api.example.com", pins: ["new"], expiresAt: now.addingTimeInterval(60), iat: 20)
+        store.save(domain: "api.example.com", jws: "old.jws.token")
+        store.save(domain: "api.example.com", jws: "new.jws.token")
 
-        XCTAssertEqual(store.load(domain: "api.example.com")?.pins, ["new"])
-        XCTAssertEqual(store.lastIat(domain: "api.example.com"), 20)
+        XCTAssertEqual(store.load(domain: "api.example.com")?.jws, "new.jws.token")
     }
 
-    func testLoadReturnsExpiredPinsetWithoutDeletingIt() {
+    func testLoadReturnsStoredEntryWithoutDeletingIt() {
         let store = InMemoryPinsetStore()
-        let expiredAt = now.addingTimeInterval(-60)
 
-        store.save(domain: "api.example.com", pins: ["old"], expiresAt: expiredAt, iat: 100)
+        store.save(domain: "api.example.com", jws: "signed.jws.token")
 
         let pinset = store.load(domain: "api.example.com")
 
-        XCTAssertNotNil(pinset, "An expired pinset must still be returned so its iat survives")
-        XCTAssertTrue(pinset?.isExpired(at: now) ?? false)
-        XCTAssertEqual(pinset?.iat, 100)
-        XCTAssertEqual(store.lastIat(domain: "api.example.com"), 100)
+        XCTAssertNotNil(pinset, "The signed JWS must stay until explicitly deleted so its iat survives")
+        XCTAssertEqual(pinset?.jws, "signed.jws.token")
         XCTAssertEqual(store.allDomains(), ["api.example.com"])
     }
 
     func testDeleteRemovesPinsetAndMarker() {
         let store = InMemoryPinsetStore()
-        store.save(domain: "api.example.com", pins: ["pin"], expiresAt: now, iat: 5)
+        store.save(domain: "api.example.com", jws: "signed.jws.token")
 
         store.delete(domain: "api.example.com")
 
         XCTAssertNil(store.load(domain: "api.example.com"))
-        XCTAssertNil(store.lastIat(domain: "api.example.com"))
         XCTAssertTrue(store.allDomains().isEmpty)
     }
 
     func testAllDomainsReturnsEveryStoredDomain() {
         let store = InMemoryPinsetStore()
-        store.save(domain: "api.example.com", pins: ["a"], expiresAt: now, iat: 1)
-        store.save(domain: "cdn.example.com", pins: ["b"], expiresAt: now, iat: 1)
+        store.save(domain: "api.example.com", jws: "token-a")
+        store.save(domain: "cdn.example.com", jws: "token-b")
 
         XCTAssertEqual(Set(store.allDomains()), Set(["api.example.com", "cdn.example.com"]))
     }
 
     func testDomainKeysAreNormalized() {
         let store = InMemoryPinsetStore()
-        store.save(domain: "API.Example.COM.", pins: ["pin"], expiresAt: now, iat: 1)
+        store.save(domain: "API.Example.COM.", jws: "signed.jws.token")
 
-        XCTAssertNotNil(store.load(domain: "api.example.com"))
-        XCTAssertEqual(store.lastIat(domain: "api.example.com"), 1)
+        XCTAssertEqual(store.load(domain: "api.example.com")?.jws, "signed.jws.token")
         XCTAssertEqual(store.allDomains(), ["api.example.com"])
+    }
+
+    func testStoredPinsetRoundTripsThroughJSON() throws {
+        let pinset = StoredPinset(domain: "api.example.com", jws: "header.payload.signature")
+
+        let data = try JSONEncoder().encode(pinset)
+        let decoded = try JSONDecoder().decode(StoredPinset.self, from: data)
+
+        XCTAssertEqual(decoded, pinset)
+    }
+
+    func testStoredPinsetDoesNotCarryDecodedPins() throws {
+        let pinset = StoredPinset(domain: "api.example.com", jws: "header.payload.signature")
+
+        let json = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: JSONEncoder().encode(pinset)) as? [String: Any]
+        )
+
+        XCTAssertEqual(Set(json.keys), Set(["domain", "jws"]), "Only the signed envelope is persisted")
     }
 
     func testPinsetIsNotExpiredBeforeItsExpiry() {

@@ -61,14 +61,22 @@ internal final class CryptoService {
     ///   - jwsString: The JWS token in compact serialization format
     ///   - publicKey: The ECDSA P-256 public key as a Base64-encoded string (SPKI format)
     ///   - expectedDomain: The domain we requested pins for (optional, but recommended for security)
+    ///   - allowExpired: Skip only the `exp` check. Used to read the `iat` anti-rollback marker
+    ///     from a genuinely signed but already expired pinset. The signature, algorithm, domain
+    ///     and `iat` sanity check are still enforced.
     /// - Returns: The decoded and validated payload
     /// - Throws: `CryptoError` if verification fails
-    func verifyJWS(jwsString: String, publicKey: String, expectedDomain: String? = nil) throws -> JWSPayload {
+    func verifyJWS(
+        jwsString: String,
+        publicKey: String,
+        expectedDomain: String? = nil,
+        allowExpired: Bool = false
+    ) throws -> JWSPayload {
         let jws = try parseJWS(jwsString)
         let verifier = try createVerifier(from: publicKey)
         let payload = try verifySignature(jws: jws, verifier: verifier)
         let decodedPayload = try decodePayload(payload)
-        try validateTimestamps(decodedPayload)
+        try validateTimestamps(decodedPayload, allowExpired: allowExpired)
         try validateDomain(decodedPayload, expectedDomain: expectedDomain)
         return decodedPayload
     }
@@ -156,16 +164,19 @@ internal final class CryptoService {
         }
     }
     
-    private func validateTimestamps(_ payload: JWSPayload) throws {
+    private func validateTimestamps(_ payload: JWSPayload, allowExpired: Bool) throws {
         let now = currentTimestamp()
         let clockSkewTolerance = 300 // 5 minutes
-        
-        // Check if token is not expired
-        guard payload.exp > now else {
-            NSLog("[DynamicPinning] Token expired: exp=\(payload.exp), now=\(now)")
-            throw CryptoError.tokenExpired
+
+        // Check if token is not expired. Callers may skip only this check when they need the
+        // anti-rollback marker from an expired-but-genuine pinset.
+        if !allowExpired {
+            guard payload.exp > now else {
+                NSLog("[DynamicPinning] Token expired: exp=\(payload.exp), now=\(now)")
+                throw CryptoError.tokenExpired
+            }
         }
-        
+
         // Check if iat is not too far in the future (with clock skew tolerance)
         guard payload.iat <= now + clockSkewTolerance else {
             NSLog("[DynamicPinning] Token iat too far in future: iat=\(payload.iat), now=\(now)")

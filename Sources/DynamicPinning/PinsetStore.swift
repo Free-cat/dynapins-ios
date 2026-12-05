@@ -3,8 +3,9 @@ import Security
 
 /// A verified set of **Pins** for one configured domain, together with its validity window.
 ///
-/// A `Pinset` is persisted after its JWS has been signature-verified. The `iat` is kept even
-/// after the pinset expires so it can still act as the per-domain **Anti-rollback** marker.
+/// A `Pinset` is only ever produced by signature-verifying a `StoredPinset`'s JWS. The `iat` is
+/// kept even after the pinset expires so it can still act as the per-domain **Anti-rollback**
+/// marker.
 struct Pinset: Codable, Equatable {
     /// The normalized configured domain (or wildcard pattern) this pinset belongs to.
     let domain: String
@@ -21,19 +22,29 @@ struct Pinset: Codable, Equatable {
     }
 }
 
-/// Persistence for verified **Pinsets**.
+/// A signed pinset envelope as persisted.
 ///
-/// Implementations must return an expired pinset from `load(domain:)`. Callers decide whether
-/// its `pins` are still usable, while `lastIat(domain:)` keeps returning the issue time so an
-/// older replayed pinset is rejected even after expiry.
+/// Only the compact JWS is stored. Every load re-verifies its ES256 signature and claims before
+/// trusting any pin, so writing the Keychain is not enough to inject pins: an attacker would also
+/// need the signing key. The decoded `pins` / `exp` / `iat` are deliberately not persisted.
+struct StoredPinset: Codable, Equatable {
+    /// The normalized configured domain (or wildcard pattern) the JWS is keyed under.
+    let domain: String
+    /// The compact JWS (`header.payload.signature`) returned by the pinning service.
+    let jws: String
+}
+
+/// Persistence for signed **Pinsets**.
+///
+/// Implementations store the JWS verbatim and return it even after it has expired: callers
+/// re-verify the signature, and the issue time must survive expiry so an older replayed pinset
+/// is rejected even after the pins themselves are no longer usable.
 protocol PinsetStore: AnyObject {
-    /// Stores or replaces the pinset for `domain` under its normalized key.
-    func save(domain: String, pins: [String], expiresAt: Date, iat: Int)
-    /// Loads the stored pinset for `domain`, including an expired one.
-    func load(domain: String) -> Pinset?
-    /// Returns the stored issue time for `domain`, including for an expired pinset.
-    func lastIat(domain: String) -> Int?
-    /// Removes the pinset and its anti-rollback marker for `domain`.
+    /// Stores or replaces the signed JWS for `domain` under its normalized key.
+    func save(domain: String, jws: String)
+    /// Loads the stored signed JWS for `domain`, including an expired one.
+    func load(domain: String) -> StoredPinset?
+    /// Removes the stored JWS (and therefore its anti-rollback marker) for `domain`.
     func delete(domain: String)
     /// All domains that currently have a stored pinset.
     func allDomains() -> [String]
@@ -55,23 +66,19 @@ func normalizedPinsetDomain(_ domain: String) -> String {
 /// An in-memory `PinsetStore` for tests and previews.
 final class InMemoryPinsetStore: PinsetStore {
     private let lock = NSLock()
-    private var pinsets: [String: Pinset] = [:]
+    private var pinsets: [String: StoredPinset] = [:]
 
-    func save(domain: String, pins: [String], expiresAt: Date, iat: Int) {
+    func save(domain: String, jws: String) {
         let key = normalizedPinsetDomain(domain)
         lock.lock()
-        pinsets[key] = Pinset(domain: key, pins: pins, expiresAt: expiresAt, iat: iat)
+        pinsets[key] = StoredPinset(domain: key, jws: jws)
         lock.unlock()
     }
 
-    func load(domain: String) -> Pinset? {
+    func load(domain: String) -> StoredPinset? {
         lock.lock()
         defer { lock.unlock() }
         return pinsets[normalizedPinsetDomain(domain)]
-    }
-
-    func lastIat(domain: String) -> Int? {
-        return load(domain: domain)?.iat
     }
 
     func delete(domain: String) {
@@ -89,30 +96,27 @@ final class InMemoryPinsetStore: PinsetStore {
 
 // MARK: - Keychain store
 
-/// Stores verified **Pinsets** as generic-password items in the Keychain.
+/// Stores signed **Pinsets** as generic-password items in the Keychain.
 ///
-/// One item per normalized domain, under a fixed service name. The value is JSON so the
-/// pinset's `exp` and `iat` travel with it. Items are accessible after the first device unlock
-/// so a background launch can still pin requests, including on a locked-to-foreground device.
+/// One item per normalized domain, under a fixed service name. The value is the signed JWS as
+/// JSON, so all of the pinset's claims travel with their signature and are re-verified on every
+/// load. Items are accessible after the first device unlock so a background launch can still pin
+/// requests, including on a locked-to-foreground device.
 final class KeychainPinsetStore: PinsetStore {
     /// The Keychain service name shared by every pinset item.
     static let service = "com.dynapins.sdk.pinsets"
 
     private let service: String
-    private let encoder: JSONEncoder
-    private let decoder: JSONDecoder
+    private let encoder = JSONEncoder()
+    private let decoder = JSONDecoder()
 
     init(service: String = KeychainPinsetStore.service) {
         self.service = service
-        self.encoder = JSONEncoder()
-        self.encoder.dateEncodingStrategy = .secondsSince1970
-        self.decoder = JSONDecoder()
-        self.decoder.dateDecodingStrategy = .secondsSince1970
     }
 
-    func save(domain: String, pins: [String], expiresAt: Date, iat: Int) {
+    func save(domain: String, jws: String) {
         let key = normalizedPinsetDomain(domain)
-        let pinset = Pinset(domain: key, pins: pins, expiresAt: expiresAt, iat: iat)
+        let pinset = StoredPinset(domain: key, jws: jws)
 
         guard let data = try? encoder.encode(pinset) else {
             NSLog("[DynamicPinning] Failed to encode pinset for: \(key)")
@@ -138,7 +142,7 @@ final class KeychainPinsetStore: PinsetStore {
         }
     }
 
-    func load(domain: String) -> Pinset? {
+    func load(domain: String) -> StoredPinset? {
         var itemQuery = query(for: domain)
         itemQuery[kSecReturnData as String] = true
         itemQuery[kSecMatchLimit as String] = kSecMatchLimitOne
@@ -147,14 +151,10 @@ final class KeychainPinsetStore: PinsetStore {
         let status = SecItemCopyMatching(itemQuery as CFDictionary, &item)
         guard status == errSecSuccess,
               let data = item as? Data,
-              let pinset = try? decoder.decode(Pinset.self, from: data) else {
+              let pinset = try? decoder.decode(StoredPinset.self, from: data) else {
             return nil
         }
         return pinset
-    }
-
-    func lastIat(domain: String) -> Int? {
-        return load(domain: domain)?.iat
     }
 
     func delete(domain: String) {

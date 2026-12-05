@@ -2,8 +2,12 @@ import Foundation
 
 /// Applies verified **Pinsets** to local persistence and decides when a refresh is due.
 ///
+/// Persistence only ever holds the signed JWS; every read re-verifies the ES256 signature and
+/// claims against the configured trust anchor before any pin is trusted. This is what stops a
+/// Keychain writer from injecting pins without the signing key.
+///
 /// Two rules live here:
-/// - **Anti-rollback**: a pinset whose `iat` is older than the last trusted one for the same
+/// - **Anti-rollback**: a pinset whose `iat` is older than the last *verified* one for the same
 ///   configured domain is rejected. The stored `iat` is kept even after the pinset expires.
 /// - **Refresh gating**: refresh daily and when a configured pinset is close to `exp`.
 final class PinsetLifecycle {
@@ -26,61 +30,118 @@ final class PinsetLifecycle {
     static let defaultExpiryRefreshWindow: TimeInterval = 14 * 24 * 60 * 60
 
     private let store: PinsetStore
+    /// The ES256 signing public key (SPKI, Base64) used as the trust anchor for every load.
+    private let publicKey: String
+    /// Verifies stored JWS tokens, with the same injectable clock as the lifecycle.
+    private let cryptoService: CryptoService
     private let defaults: UserDefaults
     private let now: () -> Date
     private let refreshInterval: TimeInterval
     private let expiryRefreshWindow: TimeInterval
 
     /// - Parameters:
-    ///   - store: Persistence for verified pinsets.
+    ///   - store: Persistence for signed pinsets.
+    ///   - publicKey: The ES256 signing public key (SPKI, Base64) stored pinsets must verify against.
     ///   - defaults: Source of the persisted last-refresh timestamp.
     ///   - now: Injectable clock.
     ///   - refreshInterval: Time after which a successful refresh is considered stale.
     ///   - expiryRefreshWindow: Refresh early when a pinset expires within this window.
     init(
         store: PinsetStore,
+        publicKey: String,
         defaults: UserDefaults = .standard,
         now: @escaping () -> Date = Date.init,
         refreshInterval: TimeInterval = PinsetLifecycle.defaultRefreshInterval,
         expiryRefreshWindow: TimeInterval = PinsetLifecycle.defaultExpiryRefreshWindow
     ) {
         self.store = store
+        self.publicKey = publicKey
         self.defaults = defaults
         self.now = now
+        self.cryptoService = CryptoService(currentTimestamp: { Int(now().timeIntervalSince1970) })
         self.refreshInterval = refreshInterval
         self.expiryRefreshWindow = expiryRefreshWindow
     }
 
     // MARK: - Loading
 
-    /// The stored pinset for `domain` when it is still valid at the current time.
+    /// Loads the stored JWS for `domain` and re-verifies it before trusting its pins.
     ///
-    /// Expired pinsets are never returned here, but they remain in the store so their `iat`
-    /// keeps blocking older replayed sets.
-    func usablePinset(forDomain domain: String) -> Pinset? {
-        guard let pinset = store.load(domain: domain), !pinset.isExpired(at: now()) else {
+    /// Returns a `Pinset` only when the signature, algorithm, `exp`, `iat` skew and domain all
+    /// validate and the pinset is not expired. Any other outcome returns `nil`, so stored but
+    /// unverified data can never authorize a connection.
+    ///
+    /// Entries that fail verification (forged signature, wrong domain, malformed token) are
+    /// deleted. Genuinely signed but expired pinsets are kept so their `iat` keeps blocking
+    /// older replayed sets.
+    func verifiedPinset(forDomain domain: String) -> Pinset? {
+        let key = normalizedPinsetDomain(domain)
+        guard let stored = store.load(domain: key) else {
             return nil
         }
-        return pinset
+
+        do {
+            let payload = try cryptoService.verifyJWS(
+                jwsString: stored.jws,
+                publicKey: publicKey,
+                expectedDomain: key
+            )
+
+            guard !payload.pins.isEmpty else {
+                store.delete(domain: key)
+                return nil
+            }
+
+            let pinset = Pinset(
+                domain: key,
+                pins: payload.pins,
+                expiresAt: Date(timeIntervalSince1970: TimeInterval(payload.exp)),
+                iat: payload.iat
+            )
+
+            guard !pinset.isExpired(at: now()) else {
+                return nil
+            }
+            return pinset
+        } catch {
+            discardIfTampered(stored, error: error)
+            return nil
+        }
     }
 
-    /// The last trusted issue time for `domain`, even when its pinset has expired.
-    func lastIat(forDomain domain: String) -> Int? {
-        return store.lastIat(domain: domain)
+    /// The last **verified** issue time for `domain`, even when its pinset has expired.
+    ///
+    /// A stored entry whose JWS does not verify (for example one injected by someone with
+    /// Keychain-write access but without the signing key) yields `nil`, so it cannot forge a
+    /// high anti-rollback marker.
+    func lastVerifiedIat(forDomain domain: String) -> Int? {
+        let key = normalizedPinsetDomain(domain)
+        guard let stored = store.load(domain: key),
+              let payload = try? cryptoService.verifyJWS(
+                jwsString: stored.jws,
+                publicKey: publicKey,
+                expectedDomain: key,
+                allowExpired: true
+              ) else {
+            return nil
+        }
+        return payload.iat
     }
 
     // MARK: - Anti-rollback
 
-    /// Persists a verified pinset unless its `iat` is older than the stored marker.
+    /// Persists a verified JWS unless its `iat` is older than the last verified marker.
     ///
     /// Equal `iat` values are accepted so a reissued set with the same issue time still
     /// refreshes its pins and expiry.
-    func accept(domain: String, pins: [String], iat: Int, expiresAt: Date) -> Acceptance {
-        if let storedIat = store.lastIat(domain: domain), iat < storedIat {
-            return .rejectedStaleIat(stored: storedIat, received: iat)
+    func accept(domain: String, jws: String, receivedIat: Int) -> Acceptance {
+        let key = normalizedPinsetDomain(domain)
+
+        if let storedIat = lastVerifiedIat(forDomain: key), receivedIat < storedIat {
+            return .rejectedStaleIat(stored: storedIat, received: receivedIat)
         }
 
-        store.save(domain: domain, pins: pins, expiresAt: expiresAt, iat: iat)
+        store.save(domain: key, jws: jws)
         return .accepted
     }
 
@@ -89,8 +150,8 @@ final class PinsetLifecycle {
     /// Whether a refresh is due now.
     ///
     /// True when there has never been a successful refresh, when the last one is older than
-    /// `refreshInterval`, or when any configured pinset is missing, expired, or expires within
-    /// `expiryRefreshWindow`.
+    /// `refreshInterval`, or when any configured pinset is missing, expired, unverifiable, or
+    /// expires within `expiryRefreshWindow`.
     ///
     /// - Parameters:
     ///   - configuredDomains: Domains the app asked to pin.
@@ -100,7 +161,7 @@ final class PinsetLifecycle {
 
         if let lastRefresh = lastRefresh, current.timeIntervalSince(lastRefresh) < refreshInterval {
             for domain in configuredDomains {
-                guard let pinset = store.load(domain: domain) else {
+                guard let pinset = verifiedPinset(forDomain: domain) else {
                     return true
                 }
                 if pinset.expiresAt <= current ||
@@ -141,5 +202,25 @@ final class PinsetLifecycle {
     /// Records a successful refresh at the current time.
     func recordRefresh(at date: Date? = nil) {
         defaults.set((date ?? now()).timeIntervalSince1970, forKey: Self.lastRefreshDefaultsKey)
+    }
+
+    // MARK: - Helpers
+
+    /// Deletes an entry whose signature/claims do not verify, while preserving a genuinely
+    /// signed pinset whose only problem is that it has expired (or has a future-skewed `iat`):
+    /// those still carry a trustworthy anti-rollback marker.
+    private func discardIfTampered(_ stored: StoredPinset, error: Error) {
+        guard let cryptoError = error as? CryptoService.CryptoError else {
+            store.delete(domain: stored.domain)
+            return
+        }
+        switch cryptoError {
+        case .tokenExpired, .invalidTimestamp:
+            // Genuinely signed but expired (or skew-forward) sets still carry a trustworthy
+            // anti-rollback marker, so keep them.
+            return
+        default:
+            store.delete(domain: stored.domain)
+        }
     }
 }

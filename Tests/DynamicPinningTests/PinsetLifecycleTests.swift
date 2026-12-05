@@ -1,7 +1,8 @@
 @testable import DynamicPinning
+import CryptoKit
 import XCTest
 
-/// Tests for per-domain anti-rollback and refresh gating.
+/// Tests for JWS re-verification, per-domain anti-rollback and refresh gating.
 final class PinsetLifecycleTests: XCTestCase {
 
     private let suiteName = "com.dynapins.tests.pinset-lifecycle"
@@ -9,124 +10,254 @@ final class PinsetLifecycleTests: XCTestCase {
 
     private var store: InMemoryPinsetStore!
     private var defaults: UserDefaults!
+    private var keys: JWSTestHelper.TestKeyPair!
+
+    private var nowEpoch: Int { Int(now.timeIntervalSince1970) }
 
     override func setUp() {
         super.setUp()
         store = InMemoryPinsetStore()
         defaults = UserDefaults(suiteName: suiteName)
         defaults.removePersistentDomain(forName: suiteName)
+        keys = JWSTestHelper.generateKeyPair()
     }
 
     override func tearDown() {
         defaults.removePersistentDomain(forName: suiteName)
         defaults = nil
         store = nil
+        keys = nil
         super.tearDown()
     }
 
     private func makeLifecycle() -> PinsetLifecycle {
-        return PinsetLifecycle(store: store, defaults: defaults, now: { [now] in now })
+        return PinsetLifecycle(
+            store: store,
+            publicKey: keys.publicKeyBase64,
+            defaults: defaults,
+            now: { [now] in now }
+        )
+    }
+
+    @discardableResult
+    private func makeJWS(
+        domain: String = "api.example.com",
+        pins: [String],
+        iat: Int,
+        exp: Int,
+        key: P256.Signing.PrivateKey? = nil
+    ) throws -> String {
+        return try JWSTestHelper.createSignedFingerprint(
+            domain: domain,
+            pins: pins,
+            privateKey: key ?? keys.privateKey,
+            iat: iat,
+            exp: exp
+        )
+    }
+
+    // MARK: - Re-verification on load
+
+    func testGenuineStoredJWSIsVerifiedAndUsed() throws {
+        let lifecycle = makeLifecycle()
+        let jws = try makeJWS(pins: ["leaf-pin"], iat: nowEpoch - 30, exp: nowEpoch + 3_600)
+        store.save(domain: "api.example.com", jws: jws)
+
+        let pinset = lifecycle.verifiedPinset(forDomain: "api.example.com")
+
+        XCTAssertEqual(pinset?.domain, "api.example.com")
+        XCTAssertEqual(pinset?.pins, ["leaf-pin"])
+        XCTAssertEqual(pinset?.iat, nowEpoch - 30)
+        XCTAssertEqual(pinset?.expiresAt, Date(timeIntervalSince1970: TimeInterval(nowEpoch + 3_600)))
+    }
+
+    func testTamperedStoredJWSIsRejectedAndNotUsed() throws {
+        let lifecycle = makeLifecycle()
+        let genuine = try makeJWS(pins: ["leaf-pin"], iat: nowEpoch - 30, exp: nowEpoch + 3_600)
+
+        var tampered = genuine
+        let last = tampered.removeLast()
+        tampered.append(last == "A" ? "B" : "A")
+        store.save(domain: "api.example.com", jws: tampered)
+
+        XCTAssertNil(lifecycle.verifiedPinset(forDomain: "api.example.com"), "A tampered signature must not authorize")
+        XCTAssertNil(lifecycle.lastVerifiedIat(forDomain: "api.example.com"))
+        XCTAssertNil(store.load(domain: "api.example.com"), "An entry that fails verification is discarded")
+    }
+
+    func testInjectedJWSFromAnotherKeyIsRejected() throws {
+        let lifecycle = makeLifecycle()
+        let attacker = JWSTestHelper.generateKeyPair()
+        let injected = try makeJWS(
+            pins: ["attacker-pin"],
+            iat: nowEpoch - 30,
+            exp: nowEpoch + 3_600,
+            key: attacker.privateKey
+        )
+        store.save(domain: "api.example.com", jws: injected)
+
+        XCTAssertNil(
+            lifecycle.verifiedPinset(forDomain: "api.example.com"),
+            "Only the configured signing key is trusted"
+        )
+    }
+
+    func testMalformedStoredJWSIsRejected() {
+        let lifecycle = makeLifecycle()
+        store.save(domain: "api.example.com", jws: "not-a-jws")
+
+        XCTAssertNil(lifecycle.verifiedPinset(forDomain: "api.example.com"))
+        XCTAssertNil(lifecycle.lastVerifiedIat(forDomain: "api.example.com"))
+    }
+
+    func testGenuineJWSForAnotherDomainIsRejected() throws {
+        let lifecycle = makeLifecycle()
+        let jws = try makeJWS(
+            domain: "cdn.example.com",
+            pins: ["cdn-pin"],
+            iat: nowEpoch - 30,
+            exp: nowEpoch + 3_600
+        )
+        store.save(domain: "api.example.com", jws: jws)
+
+        XCTAssertNil(
+            lifecycle.verifiedPinset(forDomain: "api.example.com"),
+            "A valid signature for another domain must not authorize this key"
+        )
+    }
+
+    func testVerifiedPinsetReturnsUnexpiredEntry() throws {
+        let lifecycle = makeLifecycle()
+        let jws = try makeJWS(pins: ["pin"], iat: nowEpoch - 30, exp: nowEpoch + 60)
+        store.save(domain: "api.example.com", jws: jws)
+
+        let pinset = lifecycle.verifiedPinset(forDomain: "api.example.com")
+
+        XCTAssertEqual(pinset?.pins, ["pin"])
+        XCTAssertEqual(pinset?.iat, nowEpoch - 30)
     }
 
     // MARK: - Anti-rollback
 
-    func testLowerIatIsRejected() {
+    func testLowerIatIsRejected() throws {
         let lifecycle = makeLifecycle()
+        let trusted = try makeJWS(pins: ["pin-1"], iat: 100, exp: nowEpoch + 3_600)
+        let stale = try makeJWS(pins: ["pin-2"], iat: 99, exp: nowEpoch + 3_600)
 
         XCTAssertEqual(
-            lifecycle.accept(domain: "api.example.com", pins: ["pin-1"], iat: 100, expiresAt: now),
+            lifecycle.accept(domain: "api.example.com", jws: trusted, receivedIat: 100),
             .accepted
         )
         XCTAssertEqual(
-            lifecycle.accept(domain: "api.example.com", pins: ["pin-2"], iat: 99, expiresAt: now),
+            lifecycle.accept(domain: "api.example.com", jws: stale, receivedIat: 99),
             .rejectedStaleIat(stored: 100, received: 99)
         )
 
-        XCTAssertEqual(store.load(domain: "api.example.com")?.pins, ["pin-1"], "A stale set must not replace the trusted pins")
-        XCTAssertEqual(store.lastIat(domain: "api.example.com"), 100)
+        XCTAssertEqual(
+            store.load(domain: "api.example.com")?.jws,
+            trusted,
+            "A stale set must not replace the trusted JWS"
+        )
+        XCTAssertEqual(lifecycle.lastVerifiedIat(forDomain: "api.example.com"), 100)
     }
 
-    func testEqualIatIsAccepted() {
+    func testEqualIatIsAccepted() throws {
         let lifecycle = makeLifecycle()
+        let first = try makeJWS(pins: ["pin-1"], iat: 100, exp: nowEpoch + 3_600)
+        let second = try makeJWS(pins: ["pin-2"], iat: 100, exp: nowEpoch + 7_200)
 
-        lifecycle.accept(domain: "api.example.com", pins: ["pin-1"], iat: 100, expiresAt: now)
-        let result = lifecycle.accept(
-            domain: "api.example.com",
-            pins: ["pin-2"],
-            iat: 100,
-            expiresAt: now.addingTimeInterval(3_600)
-        )
+        lifecycle.accept(domain: "api.example.com", jws: first, receivedIat: 100)
+        let result = lifecycle.accept(domain: "api.example.com", jws: second, receivedIat: 100)
 
         XCTAssertEqual(result, .accepted)
-        XCTAssertEqual(store.load(domain: "api.example.com")?.pins, ["pin-2"])
+        XCTAssertEqual(store.load(domain: "api.example.com")?.jws, second)
     }
 
-    func testHigherIatIsAccepted() {
+    func testHigherIatIsAccepted() throws {
         let lifecycle = makeLifecycle()
+        let first = try makeJWS(pins: ["pin-1"], iat: 100, exp: nowEpoch + 3_600)
+        let second = try makeJWS(pins: ["pin-2"], iat: 101, exp: nowEpoch + 3_600)
 
-        lifecycle.accept(domain: "api.example.com", pins: ["pin-1"], iat: 100, expiresAt: now)
-        let result = lifecycle.accept(
-            domain: "api.example.com",
-            pins: ["pin-2"],
-            iat: 101,
-            expiresAt: now.addingTimeInterval(3_600)
-        )
+        lifecycle.accept(domain: "api.example.com", jws: first, receivedIat: 100)
+        let result = lifecycle.accept(domain: "api.example.com", jws: second, receivedIat: 101)
 
         XCTAssertEqual(result, .accepted)
-        XCTAssertEqual(store.lastIat(domain: "api.example.com"), 101)
+        XCTAssertEqual(lifecycle.lastVerifiedIat(forDomain: "api.example.com"), 101)
     }
 
-    func testAntiRollbackIsIndependentPerDomain() {
+    func testAntiRollbackIsIndependentPerDomain() throws {
         let lifecycle = makeLifecycle()
+        let api200 = try makeJWS(domain: "api.example.com", pins: ["a"], iat: 200, exp: nowEpoch + 3_600)
+        let cdn100 = try makeJWS(domain: "cdn.example.com", pins: ["b"], iat: 100, exp: nowEpoch + 3_600)
+        let cdn150 = try makeJWS(domain: "cdn.example.com", pins: ["b2"], iat: 150, exp: nowEpoch + 3_600)
+        let api150 = try makeJWS(domain: "api.example.com", pins: ["a2"], iat: 150, exp: nowEpoch + 3_600)
 
-        lifecycle.accept(domain: "api.example.com", pins: ["a"], iat: 200, expiresAt: now)
-        lifecycle.accept(domain: "cdn.example.com", pins: ["b"], iat: 100, expiresAt: now)
+        lifecycle.accept(domain: "api.example.com", jws: api200, receivedIat: 200)
+        lifecycle.accept(domain: "cdn.example.com", jws: cdn100, receivedIat: 100)
 
         XCTAssertEqual(
-            lifecycle.accept(domain: "cdn.example.com", pins: ["b2"], iat: 150, expiresAt: now),
+            lifecycle.accept(domain: "cdn.example.com", jws: cdn150, receivedIat: 150),
             .accepted,
             "A domain with a lower marker must still accept a newer set"
         )
         XCTAssertEqual(
-            lifecycle.accept(domain: "api.example.com", pins: ["a2"], iat: 150, expiresAt: now),
+            lifecycle.accept(domain: "api.example.com", jws: api150, receivedIat: 150),
             .rejectedStaleIat(stored: 200, received: 150),
             "Markers must not leak between domains"
         )
     }
 
-    func testMarkerSurvivesExpiry() {
+    func testMarkerSurvivesExpiry() throws {
         let lifecycle = makeLifecycle()
-        let expiredAt = now.addingTimeInterval(-60)
-
-        store.save(domain: "api.example.com", pins: ["old"], expiresAt: expiredAt, iat: 100)
+        let expired = try makeJWS(pins: ["old"], iat: 100, exp: nowEpoch - 60)
+        store.save(domain: "api.example.com", jws: expired)
 
         XCTAssertNotNil(store.load(domain: "api.example.com"), "Expiry must not delete the stored entry")
-        XCTAssertNil(lifecycle.usablePinset(forDomain: "api.example.com"), "Expired pins must not be used")
-        XCTAssertEqual(lifecycle.lastIat(forDomain: "api.example.com"), 100, "The marker survives expiry")
+        XCTAssertNil(lifecycle.verifiedPinset(forDomain: "api.example.com"), "Expired pins must not be used")
+        XCTAssertEqual(lifecycle.lastVerifiedIat(forDomain: "api.example.com"), 100, "The marker survives expiry")
 
+        let replay = try makeJWS(pins: ["replay"], iat: 99, exp: nowEpoch + 3_600)
         XCTAssertEqual(
-            lifecycle.accept(domain: "api.example.com", pins: ["replay"], iat: 99, expiresAt: now),
+            lifecycle.accept(domain: "api.example.com", jws: replay, receivedIat: 99),
             .rejectedStaleIat(stored: 100, received: 99),
             "A replayed older set must be rejected even after expiry"
         )
-        XCTAssertEqual(store.load(domain: "api.example.com")?.pins, ["old"])
+        XCTAssertEqual(store.load(domain: "api.example.com")?.jws, expired)
     }
 
-    func testUsablePinsetReturnsUnexpiredEntry() {
+    func testInjectedEntryCannotForgeHighIat() throws {
         let lifecycle = makeLifecycle()
-        store.save(domain: "api.example.com", pins: ["pin"], expiresAt: now.addingTimeInterval(60), iat: 100)
+        let attacker = JWSTestHelper.generateKeyPair()
 
-        let pinset = lifecycle.usablePinset(forDomain: "api.example.com")
+        // An attacker with Keychain-write access swaps in their own JWS claiming a far-future iat.
+        let forged = try makeJWS(
+            pins: ["attacker-pin"],
+            iat: nowEpoch + 5_000,
+            exp: nowEpoch + 9_000,
+            key: attacker.privateKey
+        )
+        store.save(domain: "api.example.com", jws: forged)
 
-        XCTAssertEqual(pinset?.pins, ["pin"])
-        XCTAssertEqual(pinset?.iat, 100)
+        XCTAssertNil(
+            lifecycle.lastVerifiedIat(forDomain: "api.example.com"),
+            "An unverifiable entry must not supply an anti-rollback marker"
+        )
+
+        // The forged marker must not block a genuine set from being accepted.
+        let genuine = try makeJWS(pins: ["leaf-pin"], iat: nowEpoch - 10, exp: nowEpoch + 3_600)
+        XCTAssertEqual(
+            lifecycle.accept(domain: "api.example.com", jws: genuine, receivedIat: nowEpoch - 10),
+            .accepted
+        )
+        XCTAssertEqual(lifecycle.lastVerifiedIat(forDomain: "api.example.com"), nowEpoch - 10)
     }
 
     // MARK: - Refresh gating
 
-    func testMaybeRefreshRunsWithoutAnyRecordedRefresh() {
+    func testMaybeRefreshRunsWithoutAnyRecordedRefresh() throws {
         let lifecycle = makeLifecycle()
-        store.save(domain: "api.example.com", pins: ["pin"], expiresAt: now.addingTimeInterval(90 * 24 * 60 * 60), iat: 1)
+        let jws = try makeJWS(pins: ["pin"], iat: nowEpoch, exp: nowEpoch + 90 * 24 * 60 * 60)
+        store.save(domain: "api.example.com", jws: jws)
 
         var refreshCount = 0
         let triggered = lifecycle.maybeRefresh(configuredDomains: ["api.example.com"], now: now) {
@@ -137,10 +268,11 @@ final class PinsetLifecycleTests: XCTestCase {
         XCTAssertEqual(refreshCount, 1)
     }
 
-    func testNoRefreshWhenFreshAndFarFromExpiry() {
+    func testNoRefreshWhenFreshAndFarFromExpiry() throws {
         let lifecycle = makeLifecycle()
         lifecycle.recordRefresh(at: now)
-        store.save(domain: "api.example.com", pins: ["pin"], expiresAt: now.addingTimeInterval(30 * 24 * 60 * 60), iat: 1)
+        let jws = try makeJWS(pins: ["pin"], iat: nowEpoch, exp: nowEpoch + 30 * 24 * 60 * 60)
+        store.save(domain: "api.example.com", jws: jws)
 
         var refreshCount = 0
         let triggered = lifecycle.maybeRefresh(configuredDomains: ["api.example.com"], now: now) {
@@ -151,26 +283,29 @@ final class PinsetLifecycleTests: XCTestCase {
         XCTAssertEqual(refreshCount, 0)
     }
 
-    func testRefreshWhenLastRefreshIsOlderThanOneDay() {
+    func testRefreshWhenLastRefreshIsOlderThanOneDay() throws {
         let lifecycle = makeLifecycle()
         lifecycle.recordRefresh(at: now.addingTimeInterval(-25 * 60 * 60))
-        store.save(domain: "api.example.com", pins: ["pin"], expiresAt: now.addingTimeInterval(30 * 24 * 60 * 60), iat: 1)
+        let jws = try makeJWS(pins: ["pin"], iat: nowEpoch, exp: nowEpoch + 30 * 24 * 60 * 60)
+        store.save(domain: "api.example.com", jws: jws)
 
         XCTAssertTrue(lifecycle.shouldRefresh(configuredDomains: ["api.example.com"], now: now))
     }
 
-    func testNoRefreshJustUnderOneDay() {
+    func testNoRefreshJustUnderOneDay() throws {
         let lifecycle = makeLifecycle()
         lifecycle.recordRefresh(at: now.addingTimeInterval(-23 * 60 * 60))
-        store.save(domain: "api.example.com", pins: ["pin"], expiresAt: now.addingTimeInterval(30 * 24 * 60 * 60), iat: 1)
+        let jws = try makeJWS(pins: ["pin"], iat: nowEpoch, exp: nowEpoch + 30 * 24 * 60 * 60)
+        store.save(domain: "api.example.com", jws: jws)
 
         XCTAssertFalse(lifecycle.shouldRefresh(configuredDomains: ["api.example.com"], now: now))
     }
 
-    func testRefreshWhenPinsetExpiresWithinTwoWeeks() {
+    func testRefreshWhenPinsetExpiresWithinTwoWeeks() throws {
         let lifecycle = makeLifecycle()
         lifecycle.recordRefresh(at: now)
-        store.save(domain: "api.example.com", pins: ["pin"], expiresAt: now.addingTimeInterval(10 * 24 * 60 * 60), iat: 1)
+        let jws = try makeJWS(pins: ["pin"], iat: nowEpoch, exp: nowEpoch + 10 * 24 * 60 * 60)
+        store.save(domain: "api.example.com", jws: jws)
 
         var refreshCount = 0
         let triggered = lifecycle.maybeRefresh(configuredDomains: ["api.example.com"], now: now) {
@@ -181,21 +316,43 @@ final class PinsetLifecycleTests: XCTestCase {
         XCTAssertEqual(refreshCount, 1)
     }
 
-    func testRefreshWhenAnyConfiguredPinsetIsExpiredOrMissing() {
+    func testRefreshWhenAnyConfiguredPinsetIsExpiredOrMissing() throws {
         let lifecycle = makeLifecycle()
         lifecycle.recordRefresh(at: now)
-        store.save(domain: "api.example.com", pins: ["pin"], expiresAt: now.addingTimeInterval(30 * 24 * 60 * 60), iat: 1)
-        store.save(domain: "cdn.example.com", pins: ["pin"], expiresAt: now.addingTimeInterval(-1), iat: 1)
+        let valid = try makeJWS(pins: ["pin"], iat: nowEpoch, exp: nowEpoch + 30 * 24 * 60 * 60)
+        let expired = try makeJWS(domain: "cdn.example.com", pins: ["pin"], iat: nowEpoch - 7_200, exp: nowEpoch - 1)
+        store.save(domain: "api.example.com", jws: valid)
+        store.save(domain: "cdn.example.com", jws: expired)
 
         XCTAssertTrue(lifecycle.shouldRefresh(configuredDomains: ["api.example.com", "cdn.example.com"], now: now))
         XCTAssertTrue(lifecycle.shouldRefresh(configuredDomains: ["api.example.com", "missing.example.com"], now: now))
         XCTAssertFalse(lifecycle.shouldRefresh(configuredDomains: ["api.example.com"], now: now))
     }
 
-    func testRefreshTimestampPersistsAcrossLifecycleInstances() {
+    func testRefreshWhenStoredPinsetFailsVerification() throws {
+        let lifecycle = makeLifecycle()
+        lifecycle.recordRefresh(at: now)
+
+        let attacker = JWSTestHelper.generateKeyPair()
+        let injected = try makeJWS(
+            pins: ["injected-pin"],
+            iat: nowEpoch,
+            exp: nowEpoch + 30 * 24 * 60 * 60,
+            key: attacker.privateKey
+        )
+        store.save(domain: "api.example.com", jws: injected)
+
+        XCTAssertTrue(
+            lifecycle.shouldRefresh(configuredDomains: ["api.example.com"], now: now),
+            "An unverifiable pinset must not suppress a refresh"
+        )
+    }
+
+    func testRefreshTimestampPersistsAcrossLifecycleInstances() throws {
         let first = makeLifecycle()
         first.recordRefresh(at: now)
-        store.save(domain: "api.example.com", pins: ["pin"], expiresAt: now.addingTimeInterval(30 * 24 * 60 * 60), iat: 1)
+        let jws = try makeJWS(pins: ["pin"], iat: nowEpoch, exp: nowEpoch + 30 * 24 * 60 * 60)
+        store.save(domain: "api.example.com", jws: jws)
 
         let second = makeLifecycle()
         XCTAssertEqual(second.lastRefresh, now)

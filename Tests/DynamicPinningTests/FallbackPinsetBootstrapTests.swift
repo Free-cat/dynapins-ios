@@ -42,8 +42,7 @@ final class FallbackPinsetBootstrapTests: XCTestCase {
         initialize(publicKey: keys.publicKeyBase64, domains: ["api.example.com"])
 
         XCTAssertEqual(decision(forHost: "api.example.com"), .allow)
-        XCTAssertEqual(store.load(domain: "api.example.com")?.pins, [SPKIFixtures.leafPin])
-        XCTAssertEqual(store.lastIat(domain: "api.example.com"), now)
+        XCTAssertEqual(store.load(domain: "api.example.com")?.jws, jws, "The verified JWS is persisted verbatim")
     }
 
     func testFallbackWildcardIsUsedForMatchingConfiguredHost() throws {
@@ -160,15 +159,17 @@ final class FallbackPinsetBootstrapTests: XCTestCase {
         let keys = JWSTestHelper.generateKeyPair()
         let now = Int(Date().timeIntervalSince1970)
         let store = InMemoryPinsetStore()
-        store.save(
+        let cachedJWS = try JWSTestHelper.createSignedFingerprint(
             domain: "api.example.com",
             pins: [SPKIFixtures.leafPin],
-            expiresAt: Date().addingTimeInterval(3_600),
-            iat: now
+            privateKey: keys.privateKey,
+            iat: now,
+            exp: now + 3_600
         )
+        store.save(domain: "api.example.com", jws: cachedJWS)
         DynamicPinning.installStoreForTesting(store)
 
-        let jws = try JWSTestHelper.createSignedFingerprint(
+        let fallbackJWS = try JWSTestHelper.createSignedFingerprint(
             domain: "api.example.com",
             pins: [SPKIFixtures.rogueLeafPin],
             privateKey: keys.privateKey,
@@ -176,14 +177,13 @@ final class FallbackPinsetBootstrapTests: XCTestCase {
             exp: now + 7_200
         )
         DynamicPinning.installFallbackSourceForTesting(
-            StubFallbackPinsetSource(["api.example.com": jws])
+            StubFallbackPinsetSource(["api.example.com": fallbackJWS])
         )
 
         initialize(publicKey: keys.publicKeyBase64, domains: ["api.example.com"])
 
         XCTAssertEqual(decision(forHost: "api.example.com"), .allow, "The cached pinset must authorize")
-        XCTAssertEqual(store.load(domain: "api.example.com")?.pins, [SPKIFixtures.leafPin])
-        XCTAssertEqual(store.lastIat(domain: "api.example.com"), now, "The fallback must not replace the cache")
+        XCTAssertEqual(store.load(domain: "api.example.com")?.jws, cachedJWS, "The fallback must not replace the cache")
     }
 
     func testOlderFallbackIsRejectedByAntiRollback() throws {
@@ -192,15 +192,17 @@ final class FallbackPinsetBootstrapTests: XCTestCase {
         let store = InMemoryPinsetStore()
 
         // An expired Keychain set still carries the trusted anti-rollback marker.
-        store.save(
+        let cachedJWS = try JWSTestHelper.createSignedFingerprint(
             domain: "api.example.com",
             pins: ["cached-pin"],
-            expiresAt: Date().addingTimeInterval(-60),
-            iat: now
+            privateKey: keys.privateKey,
+            iat: now,
+            exp: now - 60
         )
+        store.save(domain: "api.example.com", jws: cachedJWS)
         DynamicPinning.installStoreForTesting(store)
 
-        let jws = try JWSTestHelper.createSignedFingerprint(
+        let fallbackJWS = try JWSTestHelper.createSignedFingerprint(
             domain: "api.example.com",
             pins: [SPKIFixtures.leafPin],
             privateKey: keys.privateKey,
@@ -208,14 +210,13 @@ final class FallbackPinsetBootstrapTests: XCTestCase {
             exp: now + 3_600
         )
         DynamicPinning.installFallbackSourceForTesting(
-            StubFallbackPinsetSource(["api.example.com": jws])
+            StubFallbackPinsetSource(["api.example.com": fallbackJWS])
         )
 
         initialize(publicKey: keys.publicKeyBase64, domains: ["api.example.com"])
 
         XCTAssertEqual(decision(forHost: "api.example.com"), .deny)
-        XCTAssertEqual(store.load(domain: "api.example.com")?.pins, ["cached-pin"])
-        XCTAssertEqual(store.lastIat(domain: "api.example.com"), now, "The marker must survive the replay attempt")
+        XCTAssertEqual(store.load(domain: "api.example.com")?.jws, cachedJWS)
     }
 
     // MARK: - Bundled document format

@@ -113,37 +113,16 @@ final class PinningSessionDelegateTests: XCTestCase {
         )
     }
 
-    func testDelegateLoadsUnexpiredPinsetFromStore() {
+    func testDelegateDoesNotTrustUnverifiedStoreContents() {
+        // Nothing primes the delegate's in-memory pins, and there is no store fallback.
         let store = InMemoryPinsetStore()
-        store.save(
-            domain: "api.example.com",
-            pins: [SPKIFixtures.leafPin],
-            expiresAt: Date().addingTimeInterval(3_600),
-            iat: 1
-        )
-        let delegate = PinningSessionDelegate(configuredDomains: ["api.example.com"], store: store)
-
-        XCTAssertEqual(
-            delegate.decision(forHost: "api.example.com", chain: [SPKIFixtures.leaf]),
-            .allow,
-            "The delegate must read a stored pinset when it has none in memory"
-        )
-    }
-
-    func testDelegateIgnoresExpiredPinsetFromStore() {
-        let store = InMemoryPinsetStore()
-        store.save(
-            domain: "api.example.com",
-            pins: [SPKIFixtures.leafPin],
-            expiresAt: Date().addingTimeInterval(-60),
-            iat: 1
-        )
-        let delegate = PinningSessionDelegate(configuredDomains: ["api.example.com"], store: store)
+        store.save(domain: "api.example.com", jws: "injected.jws.token")
+        let delegate = PinningSessionDelegate(configuredDomains: ["api.example.com"])
 
         XCTAssertEqual(
             delegate.decision(forHost: "api.example.com", chain: [SPKIFixtures.leaf]),
             .deny,
-            "Expired pins must not authorize even when read from the store"
+            "Stored data must reach the delegate only after re-verification; otherwise fail closed"
         )
     }
 
@@ -249,18 +228,9 @@ final class PinningSessionDelegateTests: XCTestCase {
         )
     }
 
-    func testStoredPinsetForOneDomainDoesNotAuthorizeAnother() {
-        let store = InMemoryPinsetStore()
-        store.save(
-            domain: "a.example.com",
-            pins: [SPKIFixtures.leafPin],
-            expiresAt: Date().addingTimeInterval(3_600),
-            iat: 1
-        )
-        let delegate = PinningSessionDelegate(
-            configuredDomains: ["a.example.com", "b.example.com"],
-            store: store
-        )
+    func testPinsetForOneDomainDoesNotAuthorizeAnother() {
+        let delegate = PinningSessionDelegate(configuredDomains: ["a.example.com", "b.example.com"])
+        delegate.updatePins(forDomain: "a.example.com", pins: [SPKIFixtures.leafPin])
 
         XCTAssertEqual(
             delegate.decision(forHost: "a.example.com", chain: [SPKIFixtures.leaf]),

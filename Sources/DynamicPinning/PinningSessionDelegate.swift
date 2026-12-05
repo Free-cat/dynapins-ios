@@ -52,10 +52,11 @@ final class PinningSessionDelegate: NSObject, URLSessionDelegate {
     /// Domain patterns the app asked to pin. Hosts matching these are fail-closed.
     private var configuredPatterns: Set<String>
 
-    /// Optional persistent store used as a fallback when no pinset is in memory yet.
-    private let store: PinsetStore?
-
     /// Verified pinsets keyed by their (normalized) domain or wildcard pattern.
+    ///
+    /// Only pins that were verified in this process (or re-verified from a stored JWS by
+    /// `PinsetLifecycle`) are ever placed here. There is deliberately no unverified store
+    /// fallback: a host without a verified pinset fails closed.
     private var pinsByPattern: [String: Set<String>] = [:]
 
     /// Optional observability hook. Guarded by `lock`; invoked outside it.
@@ -78,17 +79,14 @@ final class PinningSessionDelegate: NSObject, URLSessionDelegate {
     ///
     /// - Parameters:
     ///   - configuredDomains: Domains and wildcard patterns that must be pinned.
-    ///   - store: Optional pinset store read lazily when no in-memory pinset is available.
     ///   - observabilityHandler: Optional hook notified of every verdict for a configured host.
     ///   - observeOnly: When `true`, pin-policy denials are reported but not enforced.
     init(
         configuredDomains: [String],
-        store: PinsetStore? = nil,
         observabilityHandler: ((PinningEvent) -> Void)? = nil,
         observeOnly: Bool = false
     ) {
         self.configuredPatterns = Set(configuredDomains.map(Self.normalize))
-        self.store = store
         self.observabilityHandler = observabilityHandler
         #if DEBUG
         self.observeOnlyMode = observeOnly
@@ -258,7 +256,7 @@ final class PinningSessionDelegate: NSObject, URLSessionDelegate {
         let inMemoryPins = pinsByPattern[pattern]
         lock.unlock()
 
-        guard let pins = inMemoryPins ?? storedPins(forPattern: pattern), !pins.isEmpty else {
+        guard let pins = inMemoryPins, !pins.isEmpty else {
             return .deny(reason: .noPinset)
         }
 
@@ -267,14 +265,6 @@ final class PinningSessionDelegate: NSObject, URLSessionDelegate {
         }
 
         return pins.contains(leafPin) ? .allow : .deny(reason: .pinMismatch)
-    }
-
-    /// Reads an unexpired pinset from the persistent store as a lazy fallback.
-    private func storedPins(forPattern pattern: String) -> Set<String>? {
-        guard let pinset = store?.load(domain: pattern), !pinset.isExpired(at: Date()) else {
-            return nil
-        }
-        return Set(pinset.pins)
     }
 
     // MARK: - URLSessionDelegate

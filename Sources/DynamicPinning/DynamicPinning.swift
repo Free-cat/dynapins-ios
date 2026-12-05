@@ -118,15 +118,15 @@ public final class DynamicPinning {
             let store = makePinsetStore()
             let delegate = PinningSessionDelegate(
                 configuredDomains: domains,
-                store: store,
                 observabilityHandler: _observabilityHandler,
                 observeOnly: _observeOnly
             )
 
-            // Wire persistence and anti-rollback, then prime the delegate with any unexpired
-            // cached pinsets so requests can pin before the network fetch completes. Domains
-            // with no usable cache are filled from the bundled fallback file before the fetch.
-            let lifecycle = PinsetLifecycle(store: store)
+            // Wire JWS persistence, re-verification and anti-rollback, then prime the delegate
+            // with any cached pinsets whose stored JWS re-verifies so requests can pin before
+            // the network fetch completes. Domains with no usable cache are filled from the
+            // bundled fallback file before the fetch.
+            let lifecycle = PinsetLifecycle(store: store, publicKey: signingPublicKey)
             bootstrapCachedPinsets(into: delegate, lifecycle: lifecycle, domains: domains)
             bootstrapFallbackPinsets(
                 into: delegate,
@@ -305,13 +305,12 @@ public final class DynamicPinning {
                             return
                         }
 
-                        // Enforce per-domain anti-rollback, persist, then use the pinset.
-                        let expiresAt = Date(timeIntervalSince1970: TimeInterval(payload.exp))
+                        // Enforce per-domain anti-rollback, persist the signed JWS, then use
+                        // the pins we just verified from it.
                         switch lifecycle.accept(
                             domain: domain,
-                            pins: payload.pins,
-                            iat: payload.iat,
-                            expiresAt: expiresAt
+                            jws: jwsToken,
+                            receivedIat: payload.iat
                         ) {
                         case .accepted:
                             sessionDelegate?.updatePins(forDomain: domain, pins: payload.pins)
@@ -352,14 +351,15 @@ public final class DynamicPinning {
         }
     }
 
-    /// Loads every unexpired cached pinset into the delegate before the network fetch.
+    /// Loads every cached pinset whose stored JWS re-verifies into the delegate before the
+    /// network fetch. Stored data is never trusted without re-verifying its signature.
     private static func bootstrapCachedPinsets(
         into delegate: PinningSessionDelegate,
         lifecycle: PinsetLifecycle,
         domains: [String]
     ) {
         for domain in domains {
-            guard let pinset = lifecycle.usablePinset(forDomain: domain) else { continue }
+            guard let pinset = lifecycle.verifiedPinset(forDomain: domain) else { continue }
             delegate.updatePins(forDomain: domain, pins: pinset.pins)
         }
     }
@@ -379,8 +379,8 @@ public final class DynamicPinning {
         let cryptoService = CryptoService()
 
         for domain in configuration.domains {
-            // Keychain wins: never replace a valid cached pinset with bundled data.
-            guard lifecycle.usablePinset(forDomain: domain) == nil else { continue }
+            // Keychain wins: never replace a pinset whose stored JWS still verifies.
+            guard lifecycle.verifiedPinset(forDomain: domain) == nil else { continue }
             guard let jws = source.jws(forDomain: domain) else { continue }
 
             do {
@@ -395,12 +395,10 @@ public final class DynamicPinning {
                     continue
                 }
 
-                let expiresAt = Date(timeIntervalSince1970: TimeInterval(payload.exp))
                 switch lifecycle.accept(
                     domain: domain,
-                    pins: payload.pins,
-                    iat: payload.iat,
-                    expiresAt: expiresAt
+                    jws: jws,
+                    receivedIat: payload.iat
                 ) {
                 case .accepted:
                     delegate.updatePins(forDomain: domain, pins: payload.pins)
