@@ -207,6 +207,115 @@ final class PinningSessionDelegateTests: XCTestCase {
         XCTAssertNil(delegate.matchedPattern(forHost: "api.example.com"))
     }
 
+    // MARK: - Multi-domain isolation
+
+    func testEachConfiguredDomainAuthorizesOnlyAgainstItsOwnPinset() {
+        let delegate = PinningSessionDelegate(configuredDomains: ["api.example.com", "cdn.example.com"])
+        delegate.updatePins(forDomain: "api.example.com", pins: [SPKIFixtures.leafPin])
+        delegate.updatePins(forDomain: "cdn.example.com", pins: [SPKIFixtures.rogueLeafPin])
+
+        XCTAssertEqual(
+            delegate.decision(forHost: "api.example.com", chain: [SPKIFixtures.leaf]),
+            .allow
+        )
+        XCTAssertEqual(
+            delegate.decision(forHost: "api.example.com", chain: [SPKIFixtures.rogueLeaf]),
+            .deny,
+            "Domain A must not accept the pin configured for domain B"
+        )
+        XCTAssertEqual(
+            delegate.decision(forHost: "cdn.example.com", chain: [SPKIFixtures.rogueLeaf]),
+            .allow
+        )
+        XCTAssertEqual(
+            delegate.decision(forHost: "cdn.example.com", chain: [SPKIFixtures.leaf]),
+            .deny,
+            "Domain B must not accept the pin configured for domain A"
+        )
+    }
+
+    func testRequestToDomainAWithDomainBPinIsDenied() {
+        let delegate = PinningSessionDelegate(configuredDomains: ["a.example.com", "b.example.com"])
+        delegate.updatePins(forDomain: "a.example.com", pins: [SPKIFixtures.leafPin])
+        delegate.updatePins(forDomain: "b.example.com", pins: [SPKIFixtures.rogueLeafPin])
+
+        XCTAssertEqual(
+            delegate.decision(forHost: "a.example.com", chain: [SPKIFixtures.rogueLeaf]),
+            .deny
+        )
+        XCTAssertEqual(
+            delegate.decision(forHost: "a.example.com", chain: [SPKIFixtures.leaf]),
+            .allow
+        )
+    }
+
+    func testStoredPinsetForOneDomainDoesNotAuthorizeAnother() {
+        let store = InMemoryPinsetStore()
+        store.save(
+            domain: "a.example.com",
+            pins: [SPKIFixtures.leafPin],
+            expiresAt: Date().addingTimeInterval(3_600),
+            iat: 1
+        )
+        let delegate = PinningSessionDelegate(
+            configuredDomains: ["a.example.com", "b.example.com"],
+            store: store
+        )
+
+        XCTAssertEqual(
+            delegate.decision(forHost: "a.example.com", chain: [SPKIFixtures.leaf]),
+            .allow
+        )
+        XCTAssertEqual(
+            delegate.decision(forHost: "b.example.com", chain: [SPKIFixtures.leaf]),
+            .deny,
+            "A pinset stored for A must never authorize configured domain B"
+        )
+    }
+
+    func testConfiguredDomainsAreNotInterchangeable() {
+        let delegate = PinningSessionDelegate(configuredDomains: ["api.example.com", "cdn.example.com"])
+        delegate.updatePins(forDomain: "api.example.com", pins: [SPKIFixtures.leafPin])
+
+        XCTAssertEqual(
+            delegate.decision(forHost: "cdn.example.com", chain: [SPKIFixtures.leaf]),
+            .deny,
+            "A configured domain without its own pinset fails closed"
+        )
+        XCTAssertEqual(
+            delegate.decision(forHost: "cdn.example.com", chain: [SPKIFixtures.leaf]),
+            .deny
+        )
+    }
+
+    // MARK: - Wildcard matching matrix
+
+    func testWildcardMatchingMatrix() {
+        let delegate = PinningSessionDelegate(configuredDomains: ["*.example.com"])
+
+        XCTAssertEqual(delegate.matchedPattern(forHost: "api.example.com"), "*.example.com")
+        XCTAssertEqual(delegate.matchedPattern(forHost: "API.EXAMPLE.COM"), "*.example.com")
+        XCTAssertEqual(delegate.matchedPattern(forHost: "Api.Example.Com."), "*.example.com")
+        XCTAssertNil(delegate.matchedPattern(forHost: "example.com"))
+        XCTAssertNil(delegate.matchedPattern(forHost: "a.b.example.com"))
+        XCTAssertNil(delegate.matchedPattern(forHost: "notexample.com"))
+    }
+
+    func testWildcardPinsetDoesNotAuthorizeUnrelatedHost() {
+        let delegate = PinningSessionDelegate(configuredDomains: ["*.example.com"])
+        delegate.updatePins(forDomain: "*.example.com", pins: [SPKIFixtures.leafPin])
+
+        XCTAssertEqual(
+            delegate.decision(forHost: "api.example.com", chain: [SPKIFixtures.leaf]),
+            .allow
+        )
+        XCTAssertEqual(
+            delegate.decision(forHost: "notexample.com", chain: [SPKIFixtures.leaf]),
+            .performDefaultHandling,
+            "A wildcard pinset must not extend to an unrelated host"
+        )
+    }
+
     // MARK: - Pin-failure signal
 
     func testPinFailureSignalIsConsumedOnce() {

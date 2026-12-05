@@ -20,6 +20,12 @@ public final class DynamicPinning {
     /// Owns pinset persistence, anti-rollback and refresh gating (thread-safe)
     private static var _lifecycle: PinsetLifecycle?
 
+    /// Optional hook notified of pinning verdicts (thread-safe)
+    private static var _observabilityHandler: ((PinningEvent) -> Void)?
+
+    /// Whether observe-only mode is enabled (thread-safe)
+    private static var _observeOnly = false
+
     /// Number of pinset fetches currently running (thread-safe)
     private static var _activeRefreshCount = 0
 
@@ -108,7 +114,12 @@ public final class DynamicPinning {
             
             // Create the leaf-strict SPKI pinning delegate with configured domains
             let store = makePinsetStore()
-            let delegate = PinningSessionDelegate(configuredDomains: domains, store: store)
+            let delegate = PinningSessionDelegate(
+                configuredDomains: domains,
+                store: store,
+                observabilityHandler: _observabilityHandler,
+                observeOnly: _observeOnly
+            )
 
             // Wire persistence and anti-rollback, then prime the delegate with any unexpired
             // cached pinsets so requests can pin before the network fetch completes. Domains
@@ -167,6 +178,48 @@ public final class DynamicPinning {
         DispatchQueue.global(qos: .utility).async {
             startRefresh(completion: completion)
         }
+    }
+
+    /// Installs an optional observability hook for pinning verdicts.
+    ///
+    /// The handler receives a `PinningEvent` for every connection to a **Configured domain**:
+    /// `.success` when the connection is authorized and `.failure` when it is denied (or would
+    /// be denied in observe-only mode). Non-configured hosts are never reported.
+    ///
+    /// Events contain only the normalized host and a coarse reason, never certificate material
+    /// or pins.
+    ///
+    /// - Important: The handler is called **off the delegate queue**, so it must be safe to
+    ///   call from any thread. Do not perform blocking work in it.
+    /// - Parameter handler: The hook to install, or `nil` to disable reporting.
+    @available(iOS 14.0, macOS 10.15, *)
+    public static func setObservabilityHandler(_ handler: ((PinningEvent) -> Void)?) {
+        var delegate: PinningSessionDelegate?
+        queue.sync(flags: .barrier) {
+            _observabilityHandler = handler
+            delegate = _sessionDelegate
+        }
+        delegate?.setObservabilityHandler(handler)
+    }
+
+    /// Enables or disables observe-only mode. Defaults to `false` (strict, fail-closed).
+    ///
+    /// In observe-only mode a configured host whose leaf pin does not match is allowed instead
+    /// of rejected, and every verdict is reported through the observability hook. A host with
+    /// no pinset yet falls back to the platform's TLS handling. TLS validation failures always
+    /// cancel, in both modes.
+    ///
+    /// - Warning: Observe-only **removes protection** and must be used only for a staged
+    ///   rollout, never in production. Strict fail-closed is the default for a reason.
+    /// - Parameter enabled: `true` to allow connections that would be denied by the pin policy.
+    @available(iOS 14.0, macOS 10.15, *)
+    public static func setObserveOnly(_ enabled: Bool) {
+        var delegate: PinningSessionDelegate?
+        queue.sync(flags: .barrier) {
+            _observeOnly = enabled
+            delegate = _sessionDelegate
+        }
+        delegate?.setObserveOnly(enabled)
     }
 
     /// Refreshes pins only when the refresh gate says a refresh is due.
@@ -435,6 +488,8 @@ public final class DynamicPinning {
             _sessionDelegate = nil
             _lifecycle = nil
             _activeRefreshCount = 0
+            _observabilityHandler = nil
+            _observeOnly = false
             _testStore = InMemoryPinsetStore()
             _testFallbackSource = nil
         }
