@@ -16,6 +16,17 @@ public final class DynamicPinning {
     
     /// Shared URLSession delegate instance (thread-safe)
     private static var _sessionDelegate: PinningSessionDelegate?
+
+    /// Owns pinset persistence, anti-rollback and refresh gating (thread-safe)
+    private static var _lifecycle: PinsetLifecycle?
+
+    /// Number of pinset fetches currently running (thread-safe)
+    private static var _activeRefreshCount = 0
+
+    #if DEBUG
+    /// Store override used by tests so they never touch the real Keychain.
+    private static var _testStore: PinsetStore?
+    #endif
     
     /// Indicates whether the SDK has been initialized
     private static var isInitialized: Bool {
@@ -30,6 +41,11 @@ public final class DynamicPinning {
     /// Retrieves the session delegate (thread-safe)
     private static var sessionDelegate: PinningSessionDelegate? {
         return queue.sync { _sessionDelegate }
+    }
+
+    /// Retrieves the pinset lifecycle (thread-safe)
+    private static var lifecycle: PinsetLifecycle? {
+        return queue.sync { _lifecycle }
     }
     
     // MARK: - Public API
@@ -87,7 +103,17 @@ public final class DynamicPinning {
             )
             
             // Create the leaf-strict SPKI pinning delegate with configured domains
-            _sessionDelegate = PinningSessionDelegate(configuredDomains: domains)
+            let store = makePinsetStore()
+            let delegate = PinningSessionDelegate(configuredDomains: domains, store: store)
+
+            // Wire persistence and anti-rollback, then prime the delegate with any unexpired
+            // cached pinsets so requests can pin before the network fetch completes.
+            let lifecycle = PinsetLifecycle(store: store)
+            bootstrapCachedPinsets(into: delegate, lifecycle: lifecycle, domains: domains)
+
+            _sessionDelegate = delegate
+            _lifecycle = lifecycle
+            _activeRefreshCount = 1
             
             shouldProceed = true
         }
@@ -96,7 +122,7 @@ public final class DynamicPinning {
         
         // Fetch pins asynchronously; the delegate starts fail-closed until a pinset arrives
         DispatchQueue.global(qos: .userInitiated).async {
-            fetchPinsForAllDomains(completion: completion)
+            performFetchPinsForAllDomains(completion: completion)
         }
     }
     
@@ -129,16 +155,53 @@ public final class DynamicPinning {
         }
         
         DispatchQueue.global(qos: .utility).async {
-            fetchPinsForAllDomains(completion: completion)
+            startRefresh(completion: completion)
         }
     }
-    
+
+    /// Refreshes pins only when the refresh gate says a refresh is due.
+    ///
+    /// Called non-blocking from `session()`. A refresh is due when the last successful one is
+    /// older than 24 hours or when a configured pinset expires within 14 days.
+    internal static func maybeRefresh() {
+        guard let config = configuration, let lifecycle = lifecycle else { return }
+
+        DispatchQueue.global(qos: .utility).async {
+            guard lifecycle.shouldRefresh(configuredDomains: config.domains) else { return }
+            guard !isRefreshInProgress() else { return }
+            startRefresh(completion: nil)
+        }
+    }
+
+    /// Starts a refresh and tracks it as in flight.
+    private static func startRefresh(completion: ((Int, Int) -> Void)?) {
+        beginRefresh()
+        performFetchPinsForAllDomains(completion: completion)
+    }
+
+    private static func isRefreshInProgress() -> Bool {
+        return queue.sync { _activeRefreshCount > 0 }
+    }
+
+    private static func beginRefresh() {
+        queue.sync(flags: .barrier) {
+            _activeRefreshCount += 1
+        }
+    }
+
+    private static func endRefresh() {
+        queue.sync(flags: .barrier) {
+            _activeRefreshCount = max(0, _activeRefreshCount - 1)
+        }
+    }
+
     /// Fetches pins for all configured domains and updates the pinning delegate.
     /// This is called during initialization and manual refresh.
     @available(iOS 14.0, macOS 10.15, *)
-    private static func fetchPinsForAllDomains(completion: ((Int, Int) -> Void)? = nil) {
-        guard let config = configuration else {
+    private static func performFetchPinsForAllDomains(completion: ((Int, Int) -> Void)? = nil) {
+        guard let config = configuration, let lifecycle = lifecycle else {
             NSLog("[DynamicPinning] Cannot fetch pins - SDK not initialized")
+            endRefresh()
             completion?(0, 0)
             return
         }
@@ -150,6 +213,7 @@ public final class DynamicPinning {
         
         var successCount = 0
         var failureCount = 0
+        let counterLock = NSLock()
         let group = DispatchGroup()
 
         for domain in config.domains {
@@ -168,35 +232,92 @@ public final class DynamicPinning {
                             expectedDomain: domain
                         )
 
-                        // Store the verified pinset used by the pinning delegate
-                        sessionDelegate?.updatePins(forDomain: domain, pins: payload.pins)
-                        
-                        successCount += 1
-                        NSLog("[DynamicPinning] ✅ Configured pinning for: \(domain)")
+                        guard !payload.pins.isEmpty else {
+                            counterLock.lock()
+                            failureCount += 1
+                            counterLock.unlock()
+                            NSLog("[DynamicPinning] ⚠️ Empty pinset for \(domain)")
+                            return
+                        }
+
+                        // Enforce per-domain anti-rollback, persist, then use the pinset.
+                        let expiresAt = Date(timeIntervalSince1970: TimeInterval(payload.exp))
+                        switch lifecycle.accept(
+                            domain: domain,
+                            pins: payload.pins,
+                            iat: payload.iat,
+                            expiresAt: expiresAt
+                        ) {
+                        case .accepted:
+                            sessionDelegate?.updatePins(forDomain: domain, pins: payload.pins)
+                            counterLock.lock()
+                            successCount += 1
+                            counterLock.unlock()
+                            NSLog("[DynamicPinning] ✅ Configured pinning for: \(domain)")
+
+                        case .rejectedStaleIat(let stored, let received):
+                            counterLock.lock()
+                            failureCount += 1
+                            counterLock.unlock()
+                            NSLog("[DynamicPinning] ⚠️ Rejected stale pinset for \(domain): iat \(received) < \(stored)")
+                        }
                     } catch {
+                        counterLock.lock()
                         failureCount += 1
+                        counterLock.unlock()
                         NSLog("[DynamicPinning] ⚠️ Failed to verify pins for \(domain): \(error)")
                     }
                     
                 case .failure(let error):
+                    counterLock.lock()
                     failureCount += 1
+                    counterLock.unlock()
                     NSLog("[DynamicPinning] ⚠️ Failed to fetch pins for \(domain): \(error)")
                 }
             }
         }
         
         group.notify(queue: .main) {
+            if successCount > 0 {
+                lifecycle.recordRefresh()
+            }
+            endRefresh()
             NSLog("[DynamicPinning] Pin refresh complete: \(successCount) succeeded, \(failureCount) failed")
             completion?(successCount, failureCount)
         }
     }
+
+    /// Loads every unexpired cached pinset into the delegate before the network fetch.
+    private static func bootstrapCachedPinsets(
+        into delegate: PinningSessionDelegate,
+        lifecycle: PinsetLifecycle,
+        domains: [String]
+    ) {
+        for domain in domains {
+            guard let pinset = lifecycle.usablePinset(forDomain: domain) else { continue }
+            delegate.updatePins(forDomain: domain, pins: pinset.pins)
+        }
+    }
+
+    /// Returns the Keychain store, or the test override when one is installed.
+    private static func makePinsetStore() -> PinsetStore {
+        #if DEBUG
+        if let store = _testStore {
+            return store
+        }
+        #endif
+        return KeychainPinsetStore()
+    }
     
-    /// Returns a URLSession with automatic pin refresh on SSL errors.
+    /// Returns a URLSession with automatic pin refresh on a leaf pin mismatch.
     ///
     /// This session automatically handles certificate rotation by:
     /// 1. Validating server certificates against the configured SPKI pins
-    /// 2. Detecting SSL validation failures (e.g., when certificates are rotated)
-    /// 3. Fetching fresh pins from the server and retrying
+    /// 2. Detecting a pin-policy denial via the delegate's one-shot signal
+    /// 3. Refreshing pins from the server and retrying once
+    ///
+    /// A user-cancelled request (also `-999`) carries no pin-failure signal and is surfaced
+    /// to the caller unchanged. The session also checks whether a background refresh is due.
     ///
     /// This enables **zero-downtime certificate rotation** without app restart.
     ///
@@ -209,6 +330,9 @@ public final class DynamicPinning {
         guard let delegate = sessionDelegate else {
             preconditionFailure("DynamicPinning.session() called before initialize(). You must call initialize(publicKey:serviceURL:domains:) first.")
         }
+
+        // Opportunistically refresh stale or soon-to-expire pinsets, off the caller's thread.
+        maybeRefresh()
         
         // Create URLSession with our SPKI pinning delegate for explicit SSL validation
         let config = URLSessionConfiguration.default
@@ -217,8 +341,11 @@ public final class DynamicPinning {
         
         let urlSession = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
         
-        // Return session that auto-retries with fresh pins on SSL errors
-        return PinningURLSession(session: urlSession)
+        // Retry only when the delegate reports a genuine pin-policy denial for this host.
+        return PinningURLSession(
+            session: urlSession,
+            pinFailureSignal: { host in delegate.consumePinFailure(forHost: host) }
+        )
     }
     
     // Prevent instantiation
@@ -234,7 +361,23 @@ public final class DynamicPinning {
         queue.sync(flags: .barrier) {
             _configuration = nil
             _sessionDelegate = nil
+            _lifecycle = nil
+            _activeRefreshCount = 0
+            _testStore = InMemoryPinsetStore()
         }
+        UserDefaults.standard.removeObject(forKey: PinsetLifecycle.lastRefreshDefaultsKey)
+    }
+
+    /// Installs an in-memory store for tests before `initialize`.
+    internal static func installStoreForTesting(_ store: PinsetStore) {
+        queue.sync(flags: .barrier) {
+            _testStore = store
+        }
+    }
+
+    /// The live delegate, exposed for lifecycle tests.
+    internal static var delegateForTesting: PinningSessionDelegate? {
+        return sessionDelegate
     }
     #endif
 }

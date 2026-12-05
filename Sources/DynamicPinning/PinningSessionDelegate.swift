@@ -29,14 +29,26 @@ final class PinningSessionDelegate: NSObject, URLSessionDelegate {
     /// Domain patterns the app asked to pin. Hosts matching these are fail-closed.
     private var configuredPatterns: Set<String>
 
+    /// Optional persistent store used as a fallback when no pinset is in memory yet.
+    private let store: PinsetStore?
+
     /// Verified pinsets keyed by their (normalized) domain or wildcard pattern.
     private var pinsByPattern: [String: Set<String>] = [:]
 
+    /// Hosts whose last authorization attempt was denied by the pin policy.
+    ///
+    /// This is a one-shot signal consumed by `PinningURLSession` so a true leaf mismatch
+    /// triggers a refresh while a user-cancelled request (also `-999`) does not.
+    private var pinFailures: Set<String> = []
+
     /// Creates a delegate for the given configured domains.
     ///
-    /// - Parameter configuredDomains: Domains and wildcard patterns that must be pinned.
-    init(configuredDomains: [String]) {
+    /// - Parameters:
+    ///   - configuredDomains: Domains and wildcard patterns that must be pinned.
+    ///   - store: Optional pinset store read lazily when no in-memory pinset is available.
+    init(configuredDomains: [String], store: PinsetStore? = nil) {
         self.configuredPatterns = Set(configuredDomains.map(Self.normalize))
+        self.store = store
         super.init()
     }
 
@@ -60,6 +72,30 @@ final class PinningSessionDelegate: NSObject, URLSessionDelegate {
         pinsByPattern[pattern] = Set(pins)
         lock.unlock()
         NSLog("[DynamicPinning] Stored \(pins.count) pin(s) for: \(pattern)")
+    }
+
+    // MARK: - Pin failure signal
+
+    /// Records that the pin policy denied `host`.
+    ///
+    /// Called by the authentication handler when the leaf pin did not match or when a
+    /// configured host has no pinset (fail-closed).
+    func recordPinFailure(forHost host: String) {
+        let normalizedHost = Self.normalize(host)
+        lock.lock()
+        pinFailures.insert(normalizedHost)
+        lock.unlock()
+    }
+
+    /// Consumes the one-shot pin failure signal for `host`.
+    ///
+    /// - Returns: `true` exactly once after a pin-policy denial for this host; `false`
+    ///   otherwise, including after the signal has already been consumed.
+    func consumePinFailure(forHost host: String) -> Bool {
+        let normalizedHost = Self.normalize(host)
+        lock.lock()
+        defer { lock.unlock() }
+        return pinFailures.remove(normalizedHost) != nil
     }
 
     // MARK: - Matching
@@ -112,14 +148,24 @@ final class PinningSessionDelegate: NSObject, URLSessionDelegate {
         }
 
         lock.lock()
-        let pins = pinsByPattern[pattern]
+        let inMemoryPins = pinsByPattern[pattern]
         lock.unlock()
+
+        let pins = inMemoryPins ?? storedPins(forPattern: pattern)
 
         guard let pins, let leaf = chain.first, let leafPin = spkiPin(leaf) else {
             return .deny
         }
 
         return pins.contains(leafPin) ? .allow : .deny
+    }
+
+    /// Reads an unexpired pinset from the persistent store as a lazy fallback.
+    private func storedPins(forPattern pattern: String) -> Set<String>? {
+        guard let pinset = store?.load(domain: pattern), !pinset.isExpired(at: Date()) else {
+            return nil
+        }
+        return Set(pinset.pins)
     }
 
     // MARK: - URLSessionDelegate
@@ -159,6 +205,7 @@ final class PinningSessionDelegate: NSObject, URLSessionDelegate {
 
         case .deny:
             NSLog("[DynamicPinning] ❌ Leaf pin rejected for: \(host)")
+            recordPinFailure(forHost: host)
             completionHandler(.cancelAuthenticationChallenge, nil)
 
         case .performDefaultHandling:

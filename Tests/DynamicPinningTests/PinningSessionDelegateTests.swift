@@ -113,6 +113,40 @@ final class PinningSessionDelegateTests: XCTestCase {
         )
     }
 
+    func testDelegateLoadsUnexpiredPinsetFromStore() {
+        let store = InMemoryPinsetStore()
+        store.save(
+            domain: "api.example.com",
+            pins: [SPKIFixtures.leafPin],
+            expiresAt: Date().addingTimeInterval(3_600),
+            iat: 1
+        )
+        let delegate = PinningSessionDelegate(configuredDomains: ["api.example.com"], store: store)
+
+        XCTAssertEqual(
+            delegate.decision(forHost: "api.example.com", chain: [SPKIFixtures.leaf]),
+            .allow,
+            "The delegate must read a stored pinset when it has none in memory"
+        )
+    }
+
+    func testDelegateIgnoresExpiredPinsetFromStore() {
+        let store = InMemoryPinsetStore()
+        store.save(
+            domain: "api.example.com",
+            pins: [SPKIFixtures.leafPin],
+            expiresAt: Date().addingTimeInterval(-60),
+            iat: 1
+        )
+        let delegate = PinningSessionDelegate(configuredDomains: ["api.example.com"], store: store)
+
+        XCTAssertEqual(
+            delegate.decision(forHost: "api.example.com", chain: [SPKIFixtures.leaf]),
+            .deny,
+            "Expired pins must not authorize even when read from the store"
+        )
+    }
+
     // MARK: - Wildcard matching
 
     func testWildcardMatchesExactlyOneExtraLabel() {
@@ -171,5 +205,30 @@ final class PinningSessionDelegateTests: XCTestCase {
 
         XCTAssertEqual(delegate.matchedPattern(forHost: "example.com"), "example.com")
         XCTAssertNil(delegate.matchedPattern(forHost: "api.example.com"))
+    }
+
+    // MARK: - Pin-failure signal
+
+    func testPinFailureSignalIsConsumedOnce() {
+        let delegate = PinningSessionDelegate(configuredDomains: ["api.example.com"])
+
+        XCTAssertFalse(delegate.consumePinFailure(forHost: "api.example.com"))
+
+        delegate.recordPinFailure(forHost: "api.example.com")
+
+        XCTAssertTrue(delegate.consumePinFailure(forHost: "api.example.com"))
+        XCTAssertFalse(
+            delegate.consumePinFailure(forHost: "api.example.com"),
+            "A pinned failure must only trigger one refresh"
+        )
+    }
+
+    func testPinFailureSignalIsPerHost() {
+        let delegate = PinningSessionDelegate(configuredDomains: ["api.example.com", "cdn.example.com"])
+
+        delegate.recordPinFailure(forHost: "api.example.com")
+
+        XCTAssertTrue(delegate.consumePinFailure(forHost: "API.EXAMPLE.COM."))
+        XCTAssertFalse(delegate.consumePinFailure(forHost: "cdn.example.com"))
     }
 }

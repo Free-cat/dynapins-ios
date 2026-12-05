@@ -1,19 +1,20 @@
 import Foundation
 
 /// A URLSession wrapper that automatically retries failed requests with fresh pins
-/// when SSL validation fails due to certificate rotation.
+/// when the leaf pin did not match the stored **Pinset**.
 ///
 /// This enables seamless certificate rotation without app restart.
 ///
 /// **How it works**:
 /// 1. URLSession delegate validates certificates against SPKI pins
-/// 2. If validation fails (pin mismatch), this session detects the error
-/// 3. Pins are refreshed from the server
-/// 4. Request is automatically retried once with updated pins
+/// 2. On a pin-policy denial the delegate records a one-shot signal for the host
+/// 3. This session consumes that signal, refreshes pins and retries once
+/// 4. A user-cancelled request (`-999`) has no signal and is passed through unchanged
 @available(iOS 14.0, macOS 10.15, *)
 public class PinningURLSession {
     
     private let underlyingSession: URLSession
+    private let pinFailureSignal: ((String) -> Bool)?
     private let queue = DispatchQueue(label: "com.dynapins.pinningsession", attributes: .concurrent)
     
     /// Track if we've already done a pin refresh for this request
@@ -23,17 +24,18 @@ public class PinningURLSession {
     /// Pin refresh handler (injectable for testing)
     internal var pinRefreshHandler: ((@escaping (Int, Int) -> Void) -> Void)?
     
-    init(session: URLSession) {
+    init(session: URLSession, pinFailureSignal: ((String) -> Bool)? = nil) {
         self.underlyingSession = session
+        self.pinFailureSignal = pinFailureSignal
         self.pinRefreshHandler = nil
     }
     
-    /// Creates a smart data task that automatically retries with fresh pins on SSL errors
+    /// Creates a smart data task that automatically retries with fresh pins on a pin mismatch
     public func dataTask(with url: URL, completionHandler: @escaping (Data?, URLResponse?, Error?) -> Void) -> URLSessionDataTask {
         return dataTask(with: URLRequest(url: url), completionHandler: completionHandler)
     }
     
-    /// Creates a smart data task that automatically retries with fresh pins on SSL errors
+    /// Creates a smart data task that automatically retries with fresh pins on a pin mismatch
     public func dataTask(with request: URLRequest, completionHandler: @escaping (Data?, URLResponse?, Error?) -> Void) -> URLSessionDataTask {
         let requestID = requestIdentifier(for: request)
         
@@ -43,46 +45,52 @@ public class PinningURLSession {
                 return
             }
             
-            // Check if this is an SSL authentication challenge failure
-            // When the pinning delegate cancels authentication, we get NSURLErrorCancelled
+            // A pin-policy denial cancels the authentication challenge, which surfaces as
+            // NSURLErrorCancelled. The delegate's one-shot signal distinguishes that from a
+            // user cancel, which must never trigger a refresh.
             if let error = error as NSError?,
-               error.domain == NSURLErrorDomain && error.code == NSURLErrorCancelled,
-               !self.hasRetried(requestID) {
-                
-                NSLog("[DynamicPinning] 🔄 SSL validation failed, refreshing pins and retrying...")
-                
-                // Mark as retried to prevent loops
-                self.markAsRetried(requestID)
-                
-                // Refresh pins and retry
-                let refreshHandler = self.pinRefreshHandler ?? { completion in
-                    DynamicPinning.refreshPins(completion: completion)
-                }
-                
-                refreshHandler { successCount, _ in
-                    guard successCount > 0 else {
-                        NSLog("[DynamicPinning] ❌ Pin refresh failed, cannot retry")
-                        completionHandler(data, response, error)
-                        return
+               error.domain == NSURLErrorDomain,
+               error.code == NSURLErrorCancelled,
+               let host = request.url?.host {
+
+                let isPinFailure = self.pinFailureSignal?(host) ?? false
+
+                if isPinFailure && !self.hasRetried(requestID) {
+                    NSLog("[DynamicPinning] 🔄 Leaf pin mismatch, refreshing pins and retrying...")
+                    
+                    // Mark as retried to prevent loops
+                    self.markAsRetried(requestID)
+                    
+                    // Refresh pins and retry
+                    let refreshHandler = self.pinRefreshHandler ?? { completion in
+                        DynamicPinning.refreshPins(completion: completion)
                     }
                     
-                    NSLog("[DynamicPinning] 🔄 Retrying request with fresh pins...")
-                    
-                    // After pins are refreshed, retry the request
-                    let retryTask = self.underlyingSession.dataTask(with: request) { retryData, retryResponse, retryError in
-                        if let retryError = retryError {
-                            NSLog("[DynamicPinning] ❌ Retry failed: \(retryError.localizedDescription)")
-                        } else {
-                            NSLog("[DynamicPinning] ✅ Retry succeeded with fresh pins")
+                    refreshHandler { successCount, _ in
+                        guard successCount > 0 else {
+                            NSLog("[DynamicPinning] ❌ Pin refresh failed, cannot retry")
+                            completionHandler(data, response, error)
+                            return
                         }
-                        completionHandler(retryData, retryResponse, retryError)
+                        
+                        NSLog("[DynamicPinning] 🔄 Retrying request with fresh pins...")
+                        
+                        // After pins are refreshed, retry the request
+                        let retryTask = self.underlyingSession.dataTask(with: request) { retryData, retryResponse, retryError in
+                            if let retryError = retryError {
+                                NSLog("[DynamicPinning] ❌ Retry failed: \(retryError.localizedDescription)")
+                            } else {
+                                NSLog("[DynamicPinning] ✅ Retry succeeded with fresh pins")
+                            }
+                            completionHandler(retryData, retryResponse, retryError)
+                        }
+                        retryTask.resume()
                     }
-                    retryTask.resume()
+                    return
                 }
-                return
             }
             
-            // Not an SSL error or already retried - pass through
+            // Not a pin failure or already retried - pass through
             completionHandler(data, response, error)
         }
     }
