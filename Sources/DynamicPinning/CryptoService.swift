@@ -47,15 +47,10 @@ internal final class CryptoService {
         }
     }
     
-    /// Verifies a JWS token and returns the decoded payload.
+    /// Verifies a JWS token with a single trust anchor.
     ///
-    /// This function:
-    /// - Parses the JWS compact serialization format
-    /// - Validates the signature using the provided ECDSA P-256 public key with ES256
-    /// - Validates the expiration (exp) claim
-    /// - Validates the issued at (iat) claim with ±5 minute clock skew tolerance
-    /// - Verifies the algorithm is ES256
-    /// - Validates that the payload domain matches the expected domain
+    /// Convenience for callers and tests that configure exactly one signing key. It delegates to
+    /// the multi-key variant, so `kid` selection and every claim check behave identically.
     ///
     /// - Parameters:
     ///   - jwsString: The JWS token in compact serialization format
@@ -72,13 +67,63 @@ internal final class CryptoService {
         expectedDomain: String? = nil,
         allowExpired: Bool = false
     ) throws -> JWSPayload {
+        return try verifyJWS(
+            jwsString: jwsString,
+            publicKeys: [publicKey],
+            expectedDomain: expectedDomain,
+            allowExpired: allowExpired
+        )
+    }
+
+    /// Verifies a JWS token against a set of trust anchors and returns the decoded payload.
+    ///
+    /// This function:
+    /// - Parses the JWS compact serialization format
+    /// - Selects a trust anchor by the JWS `kid` when one matches, otherwise tries each key
+    /// - Validates the signature using the selected ECDSA P-256 public key with ES256
+    /// - Validates the expiration (exp) claim
+    /// - Validates the issued at (iat) claim with ±5 minute clock skew tolerance
+    /// - Verifies the algorithm is ES256
+    /// - Validates that the payload domain matches the expected domain
+    ///
+    /// The `kid` on the server is the first 8 hex characters of `SHA-256(SPKI DER)`
+    /// (the server's `GenerateKeyID`). A pinset signed after a key rotation therefore verifies
+    /// as long as the new key is in the list, without removing the old one from installed apps.
+    ///
+    /// - Parameters:
+    ///   - jwsString: The JWS token in compact serialization format
+    ///   - publicKeys: Trust anchors as Base64-encoded SPKI strings, in any order
+    ///   - expectedDomain: The domain we requested pins for (optional, but recommended for security)
+    ///   - allowExpired: Skip only the `exp` check. Used to read the `iat` anti-rollback marker
+    ///     from a genuinely signed but already expired pinset. The signature, algorithm, domain
+    ///     and `iat` sanity check are still enforced.
+    /// - Returns: The decoded and validated payload
+    /// - Throws: `CryptoError` if verification fails
+    func verifyJWS(
+        jwsString: String,
+        publicKeys: [String],
+        expectedDomain: String? = nil,
+        allowExpired: Bool = false
+    ) throws -> JWSPayload {
         let jws = try parseJWS(jwsString)
-        let verifier = try createVerifier(from: publicKey)
-        let payload = try verifySignature(jws: jws, verifier: verifier)
+        let payload = try verifySignature(jws: jws, publicKeys: publicKeys)
         let decodedPayload = try decodePayload(payload)
         try validateTimestamps(decodedPayload, allowExpired: allowExpired)
         try validateDomain(decodedPayload, expectedDomain: expectedDomain)
         return decodedPayload
+    }
+
+    /// Computes the pinset `kid` for a Base64-encoded SPKI public key.
+    ///
+    /// Mirrors the pinning server's `GenerateKeyID`: hex-encode `SHA-256(SPKI DER)` and keep the
+    /// first 8 characters. Returns `nil` when the input is not valid Base64.
+    static func keyIdentifier(forPublicKey publicKey: String) -> String? {
+        guard let data = Data(base64Encoded: publicKey), !data.isEmpty else {
+            return nil
+        }
+        let digest = SHA256.hash(data: data)
+        let hex = digest.map { String(format: "%02x", $0) }.joined()
+        return String(hex.prefix(8))
     }
     
     // MARK: - Private Helper Methods
@@ -88,7 +133,7 @@ internal final class CryptoService {
             throw CryptoError.invalidJWSFormat
         }
         
-        // Extract and log kid for observability (for future key rotation support)
+        // Extract and log kid for observability; it also selects the trust anchor below
         if let kid = jws.header.kid {
             NSLog("[DynamicPinning] JWS token kid: \(kid)")
         }
@@ -149,6 +194,53 @@ internal final class CryptoService {
         } catch {
             NSLog("[DynamicPinning] JWS signature verification failed: \(error)")
             throw CryptoError.signatureVerificationFailed
+        }
+    }
+
+    /// Verifies the signature against the first trust anchor that can validate it.
+    ///
+    /// When the JWS carries a `kid` that matches a configured key, that key is authoritative:
+    /// only it is tried, so a key that rotated in cannot mask a mismatched `kid`. When the `kid`
+    /// is absent or unknown (for example a key that predates `kid`, or a client that has not yet
+    /// learned the new key), every configured key is tried until one verifies. Fail closed.
+    private func verifySignature(jws: JWS, publicKeys: [String]) throws -> Payload {
+        let candidates = keyCandidates(from: publicKeys)
+        guard !candidates.isEmpty else {
+            NSLog("[DynamicPinning] No usable signing public key configured")
+            throw CryptoError.invalidPublicKey
+        }
+
+        if let headerKid = jws.header.kid,
+           let selected = candidates.first(where: { $0.kid == headerKid }) {
+            NSLog("[DynamicPinning] Selected signing key by kid: \(headerKid)")
+            let verifier = try createVerifier(from: selected.key)
+            return try verifySignature(jws: jws, verifier: verifier)
+        }
+
+        if let headerKid = jws.header.kid {
+            NSLog("[DynamicPinning] No configured key matches kid '\(headerKid)'; trying all keys")
+        }
+
+        var lastError: Error = CryptoError.signatureVerificationFailed
+        for candidate in candidates {
+            do {
+                let verifier = try createVerifier(from: candidate.key)
+                return try verifySignature(jws: jws, verifier: verifier)
+            } catch {
+                lastError = error
+            }
+        }
+        throw lastError
+    }
+
+    /// Resolves the configured SPKI keys to `(key, kid)` pairs, dropping undecodable entries.
+    private func keyCandidates(from publicKeys: [String]) -> [(key: String, kid: String)] {
+        return publicKeys.compactMap { publicKey in
+            guard let kid = Self.keyIdentifier(forPublicKey: publicKey) else {
+                NSLog("[DynamicPinning] Skipping signing key that is not valid Base64")
+                return nil
+            }
+            return (publicKey, kid)
         }
     }
     

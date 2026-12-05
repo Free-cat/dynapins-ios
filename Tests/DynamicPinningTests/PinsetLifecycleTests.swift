@@ -30,10 +30,10 @@ final class PinsetLifecycleTests: XCTestCase {
         super.tearDown()
     }
 
-    private func makeLifecycle() -> PinsetLifecycle {
+    private func makeLifecycle(publicKeys: [String]? = nil) -> PinsetLifecycle {
         return PinsetLifecycle(
             store: store,
-            publicKey: keys.publicKeyBase64,
+            publicKeys: publicKeys ?? [keys.publicKeyBase64],
             defaults: defaults,
             now: { [now] in now }
         )
@@ -45,14 +45,16 @@ final class PinsetLifecycleTests: XCTestCase {
         pins: [String],
         iat: Int,
         exp: Int,
-        key: P256.Signing.PrivateKey? = nil
+        key: P256.Signing.PrivateKey? = nil,
+        kid: String? = nil
     ) throws -> String {
         return try JWSTestHelper.createSignedFingerprint(
             domain: domain,
             pins: pins,
             privateKey: key ?? keys.privateKey,
             iat: iat,
-            exp: exp
+            exp: exp,
+            kid: kid
         )
     }
 
@@ -99,6 +101,30 @@ final class PinsetLifecycleTests: XCTestCase {
         XCTAssertNil(
             lifecycle.verifiedPinset(forDomain: "api.example.com"),
             "Only the configured signing key is trusted"
+        )
+    }
+
+    func testStoredJWSIsReverifiedWithRotatedKeyInList() throws {
+        // The Keychain entry was written after the server rotated its signing key. Both the old
+        // and the new key are trusted, and the JWS kid selects the new one.
+        let rotatedKeys = JWSTestHelper.generateKeyPair()
+        let rotatedKid = CryptoService.keyIdentifier(forPublicKey: rotatedKeys.publicKeyBase64)
+        let lifecycle = makeLifecycle(
+            publicKeys: [keys.publicKeyBase64, rotatedKeys.publicKeyBase64]
+        )
+        let jws = try makeJWS(
+            pins: ["rotated-pin"],
+            iat: nowEpoch - 30,
+            exp: nowEpoch + 3_600,
+            key: rotatedKeys.privateKey,
+            kid: rotatedKid
+        )
+        store.save(domain: "api.example.com", jws: jws)
+
+        XCTAssertEqual(
+            lifecycle.verifiedPinset(forDomain: "api.example.com")?.pins,
+            ["rotated-pin"],
+            "A stored JWS is re-verified with the whole trust-anchor list"
         )
     }
 

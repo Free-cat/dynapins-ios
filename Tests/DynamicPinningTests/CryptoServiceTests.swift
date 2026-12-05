@@ -481,4 +481,202 @@ final class CryptoServiceTests: XCTestCase {
             XCTAssertTrue(error is CryptoService.CryptoError, "Expected CryptoError, got \(error)")
         }
     }
+
+    // MARK: - Key rotation (multiple trust anchors)
+
+    func testVerifyJWSWithSigningKeyInList() throws {
+        // Given - A JWS signed by key A, verified with a list containing A
+        let now = fixedClock!.now()
+        let jwsToken = try JWSTestHelper.createSignedFingerprint(
+            domain: "api.example.com",
+            pins: ["pin123"],
+            privateKey: testKeyPair!.privateKey,
+            iat: now,
+            exp: now + 3600,
+            kid: CryptoService.keyIdentifier(forPublicKey: testKeyPair!.publicKeyBase64)
+        )
+
+        // When
+        let payload = try cryptoService!.verifyJWS(
+            jwsString: jwsToken,
+            publicKeys: [testKeyPair!.publicKeyBase64],
+            expectedDomain: "api.example.com"
+        )
+
+        // Then
+        XCTAssertEqual(payload.domain, "api.example.com")
+        XCTAssertEqual(payload.pins, ["pin123"])
+    }
+
+    func testVerifyJWSWithRotatedKeyInList() throws {
+        // Given - An installed app still ships the old key, the server now signs with the new one
+        let oldKeys = testKeyPair!
+        let newKeys = JWSTestHelper.generateKeyPair()
+        let now = fixedClock!.now()
+        let jwsToken = try JWSTestHelper.createSignedFingerprint(
+            domain: "api.example.com",
+            pins: ["pin123"],
+            privateKey: newKeys.privateKey,
+            iat: now,
+            exp: now + 3600,
+            kid: CryptoService.keyIdentifier(forPublicKey: newKeys.publicKeyBase64)
+        )
+
+        // When - The trust-anchor list contains both keys, in either order
+        for keys in [[oldKeys.publicKeyBase64, newKeys.publicKeyBase64],
+                     [newKeys.publicKeyBase64, oldKeys.publicKeyBase64]] {
+            let payload = try cryptoService!.verifyJWS(
+                jwsString: jwsToken,
+                publicKeys: keys,
+                expectedDomain: "api.example.com"
+            )
+            XCTAssertEqual(payload.pins, ["pin123"])
+        }
+    }
+
+    func testVerifyJWSSelectsKeyByKidFromTwoKeyList() throws {
+        // Given - A two-key list; the JWS kid names the second key
+        let firstName = testKeyPair!
+        let secondName = JWSTestHelper.generateKeyPair()
+        let secondKid = try XCTUnwrap(
+            CryptoService.keyIdentifier(forPublicKey: secondName.publicKeyBase64)
+        )
+        let now = fixedClock!.now()
+        let jwsToken = try JWSTestHelper.createSignedFingerprint(
+            domain: "example.com",
+            pins: ["selected-pin"],
+            privateKey: secondName.privateKey,
+            iat: now,
+            exp: now + 3600,
+            kid: secondKid
+        )
+
+        // When
+        let payload = try cryptoService!.verifyJWS(
+            jwsString: jwsToken,
+            publicKeys: [firstName.publicKeyBase64, secondName.publicKeyBase64]
+        )
+
+        // Then
+        XCTAssertEqual(payload.pins, ["selected-pin"])
+    }
+
+    func testVerifyJWSWithMismatchedKidRejectsEvenIfSignerIsTrusted() throws {
+        // Given - The JWS claims a kid belonging to key A but is signed by key B, and both keys
+        // are trusted. A matching kid is authoritative, so the mismatched header fails closed.
+        let claimedKeys = testKeyPair!
+        let signerKeys = JWSTestHelper.generateKeyPair()
+        let claimedKid = try XCTUnwrap(
+            CryptoService.keyIdentifier(forPublicKey: claimedKeys.publicKeyBase64)
+        )
+        let now = fixedClock!.now()
+        let jwsToken = try JWSTestHelper.createSignedFingerprint(
+            domain: "example.com",
+            pins: ["pin123"],
+            privateKey: signerKeys.privateKey,
+            iat: now,
+            exp: now + 3600,
+            kid: claimedKid
+        )
+
+        // When/Then
+        XCTAssertThrowsError(
+            try cryptoService!.verifyJWS(
+                jwsString: jwsToken,
+                publicKeys: [claimedKeys.publicKeyBase64, signerKeys.publicKeyBase64]
+            )
+        ) { error in
+            guard case CryptoService.CryptoError.signatureVerificationFailed = error else {
+                XCTFail("Expected signatureVerificationFailed, got \(error)")
+                return
+            }
+        }
+    }
+
+    func testVerifyJWSWithOnlyWrongKeyInListFails() throws {
+        // Given - A list that contains only a key that did not sign the JWS
+        let now = fixedClock!.now()
+        let jwsToken = try JWSTestHelper.createSignedFingerprint(
+            domain: "example.com",
+            pins: ["pin123"],
+            privateKey: testKeyPair!.privateKey,
+            iat: now,
+            exp: now + 3600
+        )
+        let otherKeys = JWSTestHelper.generateKeyPair()
+
+        // When/Then
+        XCTAssertThrowsError(
+            try cryptoService!.verifyJWS(
+                jwsString: jwsToken,
+                publicKeys: [otherKeys.publicKeyBase64]
+            )
+        ) { error in
+            guard case CryptoService.CryptoError.signatureVerificationFailed = error else {
+                XCTFail("Expected signatureVerificationFailed, got \(error)")
+                return
+            }
+        }
+    }
+
+    func testVerifyJWSWithUnknownKidTriesEveryKey() throws {
+        // Given - An unknown kid (for example a client that has not learned the new key yet),
+        // with the signing key second in the list and a decoy first.
+        let signerKeys = testKeyPair!
+        let decoyKeys = JWSTestHelper.generateKeyPair()
+        let signerKid = try XCTUnwrap(
+            CryptoService.keyIdentifier(forPublicKey: signerKeys.publicKeyBase64)
+        )
+        XCTAssertNotEqual(signerKid, "deadbeef")
+        let now = fixedClock!.now()
+        let jwsToken = try JWSTestHelper.createSignedFingerprint(
+            domain: "example.com",
+            pins: ["pin123"],
+            privateKey: signerKeys.privateKey,
+            iat: now,
+            exp: now + 3600,
+            kid: "deadbeef"
+        )
+
+        // When
+        let payload = try cryptoService!.verifyJWS(
+            jwsString: jwsToken,
+            publicKeys: [decoyKeys.publicKeyBase64, signerKeys.publicKeyBase64]
+        )
+
+        // Then
+        XCTAssertEqual(payload.pins, ["pin123"])
+    }
+
+    func testVerifyJWSWithoutKidTriesEveryKey() throws {
+        // Given - A JWS with no kid, signed by the second key in the list
+        let signerKeys = testKeyPair!
+        let decoyKeys = JWSTestHelper.generateKeyPair()
+        let now = fixedClock!.now()
+        let jwsToken = try JWSTestHelper.createSignedFingerprint(
+            domain: "example.com",
+            pins: ["pin123"],
+            privateKey: signerKeys.privateKey,
+            iat: now,
+            exp: now + 3600
+        )
+
+        // When
+        let payload = try cryptoService!.verifyJWS(
+            jwsString: jwsToken,
+            publicKeys: [decoyKeys.publicKeyBase64, signerKeys.publicKeyBase64]
+        )
+
+        // Then
+        XCTAssertEqual(payload.pins, ["pin123"])
+    }
+
+    func testKeyIdentifierMatchesServerGenerateKeyID() {
+        // Fixed P-256 SPKI; expected value is hex(SHA-256(DER)).prefix(8), matching the
+        // pinning server's GenerateKeyID.
+        let spki = "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEhozP06mL4RsBI/5GkhmLNLb30JBjw4CTq72qRBjCmNE43Nhc/guLS+P1GpUrN1Gu45NANI7UISof+bU4NRkIWQ=="
+
+        XCTAssertEqual(CryptoService.keyIdentifier(forPublicKey: spki), "f9e17ffa")
+        XCTAssertNil(CryptoService.keyIdentifier(forPublicKey: "not_valid_base64!!!"))
+    }
 }

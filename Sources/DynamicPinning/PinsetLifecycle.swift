@@ -30,8 +30,11 @@ final class PinsetLifecycle {
     static let defaultExpiryRefreshWindow: TimeInterval = 14 * 24 * 60 * 60
 
     private let store: PinsetStore
-    /// The ES256 signing public key (SPKI, Base64) used as the trust anchor for every load.
-    private let publicKey: String
+    /// The ES256 signing public keys (SPKI, Base64) trusted for every load.
+    ///
+    /// A list rather than a single key so a rotated signing key can be trusted before the old one
+    /// is retired; the pinset's `kid` selects which key must verify it.
+    private let publicKeys: [String]
     /// Verifies stored JWS tokens, with the same injectable clock as the lifecycle.
     private let cryptoService: CryptoService
     private let defaults: UserDefaults
@@ -41,21 +44,22 @@ final class PinsetLifecycle {
 
     /// - Parameters:
     ///   - store: Persistence for signed pinsets.
-    ///   - publicKey: The ES256 signing public key (SPKI, Base64) stored pinsets must verify against.
+    ///   - publicKeys: The ES256 signing public keys (SPKI, Base64) stored pinsets may verify
+    ///     against. The JWS `kid` selects the key that must verify.
     ///   - defaults: Source of the persisted last-refresh timestamp.
     ///   - now: Injectable clock.
     ///   - refreshInterval: Time after which a successful refresh is considered stale.
     ///   - expiryRefreshWindow: Refresh early when a pinset expires within this window.
     init(
         store: PinsetStore,
-        publicKey: String,
+        publicKeys: [String],
         defaults: UserDefaults = .standard,
         now: @escaping () -> Date = Date.init,
         refreshInterval: TimeInterval = PinsetLifecycle.defaultRefreshInterval,
         expiryRefreshWindow: TimeInterval = PinsetLifecycle.defaultExpiryRefreshWindow
     ) {
         self.store = store
-        self.publicKey = publicKey
+        self.publicKeys = publicKeys
         self.defaults = defaults
         self.now = now
         self.cryptoService = CryptoService(currentTimestamp: { Int(now().timeIntervalSince1970) })
@@ -83,7 +87,7 @@ final class PinsetLifecycle {
         do {
             let payload = try cryptoService.verifyJWS(
                 jwsString: stored.jws,
-                publicKey: publicKey,
+                publicKeys: publicKeys,
                 expectedDomain: key
             )
 
@@ -119,7 +123,7 @@ final class PinsetLifecycle {
         guard let stored = store.load(domain: key),
               let payload = try? cryptoService.verifyJWS(
                 jwsString: stored.jws,
-                publicKey: publicKey,
+                publicKeys: publicKeys,
                 expectedDomain: key,
                 allowExpired: true
               ) else {

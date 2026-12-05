@@ -27,10 +27,10 @@ final class InitializationTests: XCTestCase {
         let domains = ["example.com"]
         
         // When
-        let config = Configuration(signingPublicKey: publicKey, pinningServiceURL: serviceURL, domains: domains, includeBackupPins: false)
+        let config = Configuration(signingPublicKeys: [publicKey], pinningServiceURL: serviceURL, domains: domains, includeBackupPins: false)
         
         // Then
-        XCTAssertEqual(config.signingPublicKey, publicKey)
+        XCTAssertEqual(config.signingPublicKeys, [publicKey])
         XCTAssertEqual(config.pinningServiceURL, serviceURL)
         XCTAssertEqual(config.domains, domains)
     }
@@ -55,7 +55,7 @@ final class InitializationTests: XCTestCase {
         // Then - Config is set immediately (even if pin fetch is async)
         let config = DynamicPinning.configuration
         XCTAssertNotNil(config)
-        XCTAssertEqual(config?.signingPublicKey, publicKey)
+        XCTAssertEqual(config?.signingPublicKeys, [publicKey])
         XCTAssertEqual(config?.pinningServiceURL, serviceURL)
         
         waitForExpectations(timeout: 5.0)
@@ -75,7 +75,7 @@ final class InitializationTests: XCTestCase {
             DispatchQueue.global().async {
                 let config = DynamicPinning.configuration
                 XCTAssertNotNil(config)
-                XCTAssertEqual(config?.signingPublicKey, publicKey)
+                XCTAssertEqual(config?.signingPublicKeys, [publicKey])
                 expectation.fulfill()
             }
         }
@@ -156,7 +156,7 @@ final class InitializationTests: XCTestCase {
         // Then
         let config = DynamicPinning.configuration
         XCTAssertNotNil(config)
-        XCTAssertEqual(config?.signingPublicKey, publicKey)
+        XCTAssertEqual(config?.signingPublicKeys, [publicKey])
     }
     
     func testInitializationWithDefaults() {

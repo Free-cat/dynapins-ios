@@ -219,6 +219,33 @@ final class FallbackPinsetBootstrapTests: XCTestCase {
         XCTAssertEqual(store.load(domain: "api.example.com")?.jws, cachedJWS)
     }
 
+    func testFallbackSignedWithRotatedKeyVerifiesAgainstKeyList() throws {
+        // The fallback was baked after the signing-key rotation. The installed app trusts both
+        // keys, and the JWS kid selects the new one.
+        let oldKeys = JWSTestHelper.generateKeyPair()
+        let newKeys = JWSTestHelper.generateKeyPair()
+        let newKid = CryptoService.keyIdentifier(forPublicKey: newKeys.publicKeyBase64)
+        let now = Int(Date().timeIntervalSince1970)
+        let jws = try JWSTestHelper.createSignedFingerprint(
+            domain: "api.example.com",
+            pins: [SPKIFixtures.leafPin],
+            privateKey: newKeys.privateKey,
+            iat: now,
+            exp: now + 3_600,
+            kid: newKid
+        )
+        let store = InMemoryPinsetStore()
+        DynamicPinning.installStoreForTesting(store)
+        DynamicPinning.installFallbackSourceForTesting(
+            StubFallbackPinsetSource(["api.example.com": jws])
+        )
+
+        initialize(publicKeys: [oldKeys.publicKeyBase64, newKeys.publicKeyBase64], domains: ["api.example.com"])
+
+        XCTAssertEqual(decision(forHost: "api.example.com"), .allow)
+        XCTAssertEqual(store.load(domain: "api.example.com")?.jws, jws, "The verified JWS is persisted verbatim")
+    }
+
     // MARK: - Bundled document format
 
     func testBundledSourceDecodesDomainToJWSObject() {
@@ -242,6 +269,14 @@ final class FallbackPinsetBootstrapTests: XCTestCase {
     private func initialize(publicKey: String, domains: [String]) {
         DynamicPinning.initialize(
             signingPublicKey: publicKey,
+            pinningServiceURL: serviceURL,
+            domains: domains
+        )
+    }
+
+    private func initialize(publicKeys: [String], domains: [String]) {
+        DynamicPinning.initialize(
+            signingPublicKeys: publicKeys,
             pinningServiceURL: serviceURL,
             domains: domains
         )

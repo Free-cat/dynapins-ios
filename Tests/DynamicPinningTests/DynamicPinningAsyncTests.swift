@@ -94,7 +94,7 @@ final class DynamicPinningAsyncTests: XCTestCase {
         // Then - Configuration should be set immediately
         let config = DynamicPinning.configuration
         XCTAssertNotNil(config)
-        XCTAssertEqual(config?.signingPublicKey, publicKey)
+        XCTAssertEqual(config?.signingPublicKeys, [publicKey])
         XCTAssertEqual(config?.domains, ["example.com"])
         
         // Give some time for background pin fetch to attempt

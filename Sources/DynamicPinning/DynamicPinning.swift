@@ -59,7 +59,35 @@ public final class DynamicPinning {
     
     // MARK: - Public API
     
-    /// Initializes the DynamicPinning SDK with the required configuration.
+    /// Initializes the DynamicPinning SDK with a single signing key.
+    ///
+    /// This is the original entry point, kept source-compatible. It is equivalent to calling
+    /// `initialize(signingPublicKeys:)` with a one-element list.
+    ///
+    /// - Parameters:
+    ///   - signingPublicKey: The ECDSA P-256 public key as a Base64-encoded string (SPKI format) used to verify JWS tokens
+    ///   - pinningServiceURL: The URL of the Dynapins fingerprint service
+    ///   - domains: Array of domains to pin (e.g., ["api.example.com", "cdn.example.com"])
+    ///   - includeBackupPins: If `true`, the SDK will request both primary and backup (intermediate) pins from the server. Defaults to `false`.
+    ///   - completion: Optional completion handler called when initialization finishes (success count, failure count)
+    @available(iOS 14.0, macOS 10.15, *)
+    public static func initialize(
+        signingPublicKey: String,
+        pinningServiceURL: URL,
+        domains: [String],
+        includeBackupPins: Bool = false,
+        completion: ((Int, Int) -> Void)? = nil
+    ) {
+        initialize(
+            signingPublicKeys: [signingPublicKey],
+            pinningServiceURL: pinningServiceURL,
+            domains: domains,
+            includeBackupPins: includeBackupPins,
+            completion: completion
+        )
+    }
+
+    /// Initializes the DynamicPinning SDK with one or more signing keys.
     ///
     /// This method must be called once before using any other SDK features.
     /// It will fetch pins for all specified domains asynchronously and configure SPKI pinning.
@@ -70,18 +98,24 @@ public final class DynamicPinning {
     /// Calling this method multiple times will result in a crash in DEBUG builds
     /// and a warning log in RELEASE builds.
     ///
+    /// Passing more than one key lets signing keys rotate: each pinset is verified with the key
+    /// whose `kid` (first 8 hex characters of `SHA-256(SPKI DER)`) matches the JWS header. Ship
+    /// the next key before the server starts signing with it, then drop the retired key in a
+    /// later app release.
+    ///
     /// - Parameters:
-    ///   - signingPublicKey: The ECDSA P-256 public key as a Base64-encoded string (SPKI format) used to verify JWS tokens
+    ///   - signingPublicKeys: The ECDSA P-256 public keys as Base64-encoded SPKI strings used to
+    ///     verify JWS tokens. Order does not matter.
     ///   - pinningServiceURL: The URL of the Dynapins fingerprint service
     ///   - domains: Array of domains to pin (e.g., ["api.example.com", "cdn.example.com"])
-    ///   - includeBackupPins: If `true`, the SDK will request both primary and backup (intermediate) pins from the server. Defaults to `false`.
+    ///   - includeBackupPins: Deprecated no-op, kept for wire/API compatibility. Defaults to `false`.
     ///   - completion: Optional completion handler called when initialization finishes (success count, failure count)
     ///
     /// - Warning: This method must be called exactly once. Multiple calls will cause
     ///            a crash in DEBUG mode or be ignored with a warning in RELEASE mode.
     @available(iOS 14.0, macOS 10.15, *)
     public static func initialize(
-        signingPublicKey: String,
+        signingPublicKeys: [String],
         pinningServiceURL: URL,
         domains: [String],
         includeBackupPins: Bool = false,
@@ -105,7 +139,7 @@ public final class DynamicPinning {
             #endif
             
             let configuration = Configuration(
-                signingPublicKey: signingPublicKey,
+                signingPublicKeys: signingPublicKeys,
                 pinningServiceURL: pinningServiceURL,
                 domains: domains,
                 includeBackupPins: includeBackupPins
@@ -126,7 +160,7 @@ public final class DynamicPinning {
             // with any cached pinsets whose stored JWS re-verifies so requests can pin before
             // the network fetch completes. Domains with no usable cache are filled from the
             // bundled fallback file before the fetch.
-            let lifecycle = PinsetLifecycle(store: store, publicKey: signingPublicKey)
+            let lifecycle = PinsetLifecycle(store: store, publicKeys: signingPublicKeys)
             bootstrapCachedPinsets(into: delegate, lifecycle: lifecycle, domains: domains)
             bootstrapFallbackPinsets(
                 into: delegate,
@@ -293,7 +327,7 @@ public final class DynamicPinning {
                         // Verify JWS and extract payload with domain validation
                         let payload = try cryptoService.verifyJWS(
                             jwsString: jwsToken,
-                            publicKey: config.signingPublicKey,
+                            publicKeys: config.signingPublicKeys,
                             expectedDomain: domain
                         )
 
@@ -386,7 +420,7 @@ public final class DynamicPinning {
             do {
                 let payload = try cryptoService.verifyJWS(
                     jwsString: jws,
-                    publicKey: configuration.signingPublicKey,
+                    publicKeys: configuration.signingPublicKeys,
                     expectedDomain: domain
                 )
 

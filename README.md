@@ -64,6 +64,21 @@ DynamicPinning.initialize(
 }
 ```
 
+To rotate signing keys without breaking installed apps, ship every trusted key in the list and
+let each pinset's `kid` select the right one:
+
+```swift
+DynamicPinning.initialize(
+    signingPublicKeys: [currentKey, nextKey],
+    pinningServiceURL: URL(string: "https://pins.example.com/v1/pins")!,
+    domains: ["api.example.com", "*.cdn.example.com"]
+)
+```
+
+The `kid` is the first 8 hex characters of `SHA-256(SPKI DER)` (the server's `GenerateKeyID`).
+Add the next key before the server starts signing with it, then drop the retired key in a later
+app release.
+
 ### 2. Use the Session
 
 ```swift
