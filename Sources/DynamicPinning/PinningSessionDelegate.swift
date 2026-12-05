@@ -90,7 +90,12 @@ final class PinningSessionDelegate: NSObject, URLSessionDelegate {
         self.configuredPatterns = Set(configuredDomains.map(Self.normalize))
         self.store = store
         self.observabilityHandler = observabilityHandler
+        #if DEBUG
         self.observeOnlyMode = observeOnly
+        #else
+        // Observe-only removes protection; never allow it in release builds.
+        self.observeOnlyMode = false
+        #endif
         super.init()
     }
 
@@ -111,9 +116,13 @@ final class PinningSessionDelegate: NSObject, URLSessionDelegate {
     /// Observe-only removes protection: a configured host whose leaf pin does not match is
     /// allowed instead of rejected. Use it only for a staged rollout, never in production.
     func setObserveOnly(_ enabled: Bool) {
+        #if DEBUG
         lock.lock()
         observeOnlyMode = enabled
         lock.unlock()
+        #else
+        NSLog("[DynamicPinning] observe-only is a DEBUG-only mode; ignoring in release.")
+        #endif
     }
 
     /// Reports an event to the current hook, if any.
@@ -308,6 +317,11 @@ final class PinningSessionDelegate: NSObject, URLSessionDelegate {
         }
 
         let normalizedHost = Self.normalize(host)
+
+        // Pin the SSL policy to this host so SecTrustEvaluateWithError also enforces the
+        // hostname, not just the chain (defense-in-depth against cross-host cert confusion).
+        let sslPolicy = SecPolicyCreateSSL(true, host as CFString)
+        _ = SecTrustSetPolicies(serverTrust, sslPolicy)
 
         // TLS validation (chain, hostname, expiry) is never bypassed, not even in
         // observe-only mode: a connection that fails it must always be cancelled.

@@ -111,7 +111,9 @@ public final class DynamicPinning {
                 includeBackupPins: includeBackupPins
             )
             _configuration = configuration
-            
+
+            warnIfServiceHostIsProtected(serviceURL: pinningServiceURL, domains: domains)
+
             // Create the leaf-strict SPKI pinning delegate with configured domains
             let store = makePinsetStore()
             let delegate = PinningSessionDelegate(
@@ -433,7 +435,27 @@ public final class DynamicPinning {
         #endif
         return KeychainPinsetStore()
     }
-    
+
+    /// Warns when the pinning service shares a host with a protected domain: TLS connection
+    /// reuse (HTTP/2 coalescing, keep-alive) could let a request skip the pinning challenge.
+    private static func warnIfServiceHostIsProtected(serviceURL: URL, domains: [String]) {
+        guard let host = serviceURL.host?.lowercased() else { return }
+        for pattern in domains {
+            let p = pattern.lowercased()
+            let matches: Bool
+            if p.hasPrefix("*.") {
+                let suffix = String(p.dropFirst(2))
+                matches = host == suffix || host.hasSuffix("." + suffix)
+            } else {
+                matches = host == p
+            }
+            if matches {
+                NSLog("[DynamicPinning] ⚠️ pinningServiceURL host '\(host)' is also a protected domain '\(pattern)'. Use a separate domain so TLS connection reuse cannot bypass pinning.")
+                return
+            }
+        }
+    }
+
     /// Returns a URLSession with automatic pin refresh on a leaf pin mismatch.
     ///
     /// This session automatically handles certificate rotation by:
