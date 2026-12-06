@@ -31,7 +31,7 @@ Add to your `Package.swift`:
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/Free-cat/dynapins-ios.git", from: "0.3.0")
+    .package(url: "https://github.com/Free-cat/dynapins-ios.git", from: "0.3.1")
 ]
 ```
 
@@ -43,7 +43,7 @@ Or in **Xcode**:
 ### CocoaPods
 
 ```ruby
-pod 'dynapins-ios', '~> 0.3.0'
+pod 'dynapins-ios', '~> 0.3.1'
 ```
 
 ## Quick Start
