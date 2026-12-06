@@ -20,7 +20,7 @@
 - 🔐 **JWS Verification** - Cryptographically verifies pins using ES256 signatures
 - 🔄 **Auto-Retry** - Automatically refreshes pins and retries on SSL failures
 - 🎯 **Simple Integration** - 3-line setup, works with standard URLSession
-- 🌐 **Wildcard Support** - Supports patterns like `*.example.com`
+- 🌐 **Wildcard Claim Matching** - Validates `*.example.com` pin-set claims with dot boundaries
 - 🚀 **Async/Await Ready** - Full Swift concurrency support
 
 ## Installation
@@ -58,7 +58,7 @@ import DynamicPinning
 DynamicPinning.initialize(
     signingPublicKey: "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE...", // Your ES256 public key
     pinningServiceURL: URL(string: "https://pins.example.com/v1/pins")!,
-    domains: ["api.example.com", "*.cdn.example.com"]
+    domains: ["api.example.com", "cdn.example.com"]
 ) { successCount, failureCount in
     print("✅ Pinning configured for \(successCount) domains")
 }
@@ -71,7 +71,7 @@ let each pinset's `kid` select the right one:
 DynamicPinning.initialize(
     signingPublicKeys: [currentKey, nextKey],
     pinningServiceURL: URL(string: "https://pins.example.com/v1/pins")!,
-    domains: ["api.example.com", "*.cdn.example.com"]
+    domains: ["api.example.com", "cdn.example.com"]
 )
 ```
 
@@ -190,7 +190,7 @@ DynamicPinning.initialize(
     pinningServiceURL: serviceURL,
     domains: [
         "api.example.com",      // Exact match
-        "*.cdn.example.com",    // Wildcard: matches api.cdn.example.com, img.cdn.example.com
+        "cdn.example.com",      // Concrete host; list each host you actually call
         "*.internal.example.com"
     ]
 ) { successCount, failureCount in
@@ -268,7 +268,7 @@ swift test --filter PinningIntegrationTests
 - **Domain Validation**: Payload domain must match the requested domain
 - **Fail-Closed Policy**: SSL errors for configured domains always block the connection
 - **No Downgrades**: Uses explicit URLSessionDelegate and a leaf-strict SPKI match; no swizzling
-- **Wildcard Matching**: Secure wildcard support with proper validation
+- **Wildcard Claim Matching**: a JWS `domain` claim such as `*.example.com` is matched with dot boundaries; configured fetch domains must be concrete hosts
 
 ### Security Model
 

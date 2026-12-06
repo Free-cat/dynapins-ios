@@ -21,6 +21,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - ⏪ **Anti-rollback**: a pinset whose `iat` is older than the last verified one is rejected per domain.
 - 🧪 **E2E coverage**: `make e2e-build` boots the server and runs the live pin/rotation/fallback suite.
 
+### Changed
+- Configured `domains` must be concrete hosts; wildcard entries cannot be fetched and now log a warning.
+
 ### Deprecated
 - `includeBackupPins` is a no-op kept for source compatibility.
 

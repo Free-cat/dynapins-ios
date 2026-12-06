@@ -150,6 +150,7 @@ public final class DynamicPinning {
             _configuration = configuration
 
             warnIfServiceHostIsProtected(serviceURL: pinningServiceURL, domains: domains)
+            warnIfWildcardDomains(domains)
 
             // Create the leaf-strict SPKI pinning delegate with configured domains
             let store = makePinsetStore()
@@ -490,6 +491,18 @@ public final class DynamicPinning {
                       "domain '\(pattern)'. Use a separate domain so TLS connection reuse cannot " +
                       "bypass pinning.")
                 return
+            }
+        }
+    }
+
+    /// Warns when a configured domain is a wildcard. Pins are fetched for a concrete host, so a
+    /// wildcard entry cannot be resolved into a pin set; list every host the app actually calls.
+    private static func warnIfWildcardDomains(_ domains: [String]) {
+        for domain in domains {
+            let normalized = domain.trimmingCharacters(in: .whitespaces).lowercased()
+            if normalized.hasPrefix("*.") {
+                NSLog("[DynamicPinning] ⚠️ cannot fetch pins for wildcard domain '\(domain)'; " +
+                      "configure concrete hosts instead")
             }
         }
     }
