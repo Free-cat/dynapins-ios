@@ -42,8 +42,20 @@ jobs:
 
             Requires iOS 14.0+ and Swift 5.9+. The SDK has no third-party runtime dependencies.
 
+      - name: Check CocoaPods token
+        id: pod
+        env:
+          POD_TOKEN: ${{ secrets.COCOAPODS_TRUNK_TOKEN }}
+        run: |
+          if [ -n "$POD_TOKEN" ]; then
+            echo "available=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "available=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::COCOAPODS_TRUNK_TOKEN is not configured; skipping pod trunk push."
+          fi
+
       - name: Publish to CocoaPods trunk
-        if: ${{ secrets.COCOAPODS_TRUNK_TOKEN != '' }}
+        if: steps.pod.outputs.available == 'true'
         env:
           COCOAPODS_TRUNK_TOKEN: ${{ secrets.COCOAPODS_TRUNK_TOKEN }}
         run: pod trunk push dynapins-ios.podspec --allow-warnings
