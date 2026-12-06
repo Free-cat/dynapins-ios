@@ -42,7 +42,8 @@ final class FallbackPinsetBootstrapTests: XCTestCase {
         initialize(publicKey: keys.publicKeyBase64, domains: ["api.example.com"])
 
         XCTAssertEqual(decision(forHost: "api.example.com"), .allow)
-        XCTAssertEqual(store.load(domain: "api.example.com")?.jws, jws, "The verified JWS is persisted verbatim")
+        XCTAssertNil(store.load(domain: "api.example.com"),
+                     "The bundled fallback is applied in memory, not persisted")
     }
 
     func testFallbackWildcardIsUsedForMatchingConfiguredHost() throws {
@@ -64,7 +65,8 @@ final class FallbackPinsetBootstrapTests: XCTestCase {
         initialize(publicKey: keys.publicKeyBase64, domains: ["api.example.com"])
 
         XCTAssertEqual(decision(forHost: "api.example.com"), .allow)
-        XCTAssertNotNil(store.load(domain: "api.example.com"))
+        XCTAssertNil(store.load(domain: "api.example.com"),
+                     "The wildcard fallback is applied in memory, not persisted")
     }
 
     // MARK: - Rejection
@@ -186,7 +188,7 @@ final class FallbackPinsetBootstrapTests: XCTestCase {
         XCTAssertEqual(store.load(domain: "api.example.com")?.jws, cachedJWS, "The fallback must not replace the cache")
     }
 
-    func testOlderFallbackIsRejectedByAntiRollback() throws {
+    func testOlderFallbackIsAppliedWhenStoredTokenExpired() throws {
         let keys = JWSTestHelper.generateKeyPair()
         let now = Int(Date().timeIntervalSince1970)
         let store = InMemoryPinsetStore()
@@ -215,8 +217,10 @@ final class FallbackPinsetBootstrapTests: XCTestCase {
 
         initialize(publicKey: keys.publicKeyBase64, domains: ["api.example.com"])
 
-        XCTAssertEqual(decision(forHost: "api.example.com"), .deny)
-        XCTAssertEqual(store.load(domain: "api.example.com")?.jws, cachedJWS)
+        XCTAssertEqual(decision(forHost: "api.example.com"), .allow,
+                       "The bundled fallback must bridge an expired stored token offline")
+        XCTAssertEqual(store.load(domain: "api.example.com")?.jws, cachedJWS,
+                       "The fallback must not overwrite the stored JWS or its marker")
     }
 
     func testFallbackSignedWithRotatedKeyVerifiesAgainstKeyList() throws {
@@ -243,7 +247,8 @@ final class FallbackPinsetBootstrapTests: XCTestCase {
         initialize(publicKeys: [oldKeys.publicKeyBase64, newKeys.publicKeyBase64], domains: ["api.example.com"])
 
         XCTAssertEqual(decision(forHost: "api.example.com"), .allow)
-        XCTAssertEqual(store.load(domain: "api.example.com")?.jws, jws, "The verified JWS is persisted verbatim")
+        XCTAssertNil(store.load(domain: "api.example.com"),
+                     "The bundled fallback is applied in memory, not persisted")
     }
 
     // MARK: - Bundled document format

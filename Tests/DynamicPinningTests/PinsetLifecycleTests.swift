@@ -78,8 +78,12 @@ final class PinsetLifecycleTests: XCTestCase {
         let genuine = try makeJWS(pins: ["leaf-pin"], iat: nowEpoch - 30, exp: nowEpoch + 3_600)
 
         var tampered = genuine
-        let last = tampered.removeLast()
-        tampered.append(last == "A" ? "B" : "A")
+        let parts = tampered.split(separator: ".", omittingEmptySubsequences: false)
+        XCTAssertEqual(parts.count, 3)
+        var payload = String(parts[1])
+        let first = payload.removeFirst()
+        payload = (first == "A" ? "B" : "A") + payload
+        tampered = "\(parts[0]).\(payload).\(parts[2])"
         store.save(domain: "api.example.com", jws: tampered)
 
         XCTAssertNil(lifecycle.verifiedPinset(forDomain: "api.example.com"), "A tampered signature must not authorize")
@@ -327,10 +331,11 @@ final class PinsetLifecycleTests: XCTestCase {
         XCTAssertFalse(lifecycle.shouldRefresh(configuredDomains: ["api.example.com"], now: now))
     }
 
-    func testRefreshWhenPinsetExpiresWithinTwoWeeks() throws {
+    func testRefreshWhenPinsetIsInsideItsScaledWindow() throws {
         let lifecycle = makeLifecycle()
         lifecycle.recordRefresh(at: now)
-        let jws = try makeJWS(pins: ["pin"], iat: nowEpoch, exp: nowEpoch + 10 * 24 * 60 * 60)
+        // 10-day lifetime, issued 9 days ago: 1 day left, inside the lifetime/3 window.
+        let jws = try makeJWS(pins: ["pin"], iat: nowEpoch - 9 * 24 * 60 * 60, exp: nowEpoch + 24 * 60 * 60)
         store.save(domain: "api.example.com", jws: jws)
 
         var refreshCount = 0
@@ -338,8 +343,25 @@ final class PinsetLifecycleTests: XCTestCase {
             refreshCount += 1
         }
 
-        XCTAssertTrue(triggered, "A pinset expiring inside the window must trigger a refresh")
+        XCTAssertTrue(triggered, "A pinset inside its scaled refresh window must trigger a refresh")
         XCTAssertEqual(refreshCount, 1)
+    }
+
+    func testRefreshWindowScalesWithShortLivedTokens() throws {
+        let lifecycle = makeLifecycle()
+        lifecycle.recordRefresh(at: now)
+        // 1-hour token: the window is a third of its lifetime (20 minutes).
+        let jws = try makeJWS(pins: ["pin"], iat: nowEpoch, exp: nowEpoch + 3_600)
+        store.save(domain: "api.example.com", jws: jws)
+
+        XCTAssertFalse(
+            lifecycle.shouldRefresh(configuredDomains: ["api.example.com"], now: now.addingTimeInterval(10 * 60)),
+            "A fresh 1h token must not schedule a refresh 10 minutes in"
+        )
+        XCTAssertTrue(
+            lifecycle.shouldRefresh(configuredDomains: ["api.example.com"], now: now.addingTimeInterval(45 * 60)),
+            "A 1h token with 15 minutes left is inside its 20-minute window"
+        )
     }
 
     func testRefreshWhenAnyConfiguredPinsetIsExpiredOrMissing() throws {

@@ -29,6 +29,9 @@ public final class DynamicPinning {
     /// Number of pinset fetches currently running (thread-safe)
     private static var _activeRefreshCount = 0
 
+    /// Completions waiting for the in-flight refresh (thread-safe)
+    private static var _refreshWaiters: [(Int, Int) -> Void] = []
+
     #if DEBUG
     /// Store override used by tests so they never touch the real Keychain.
     private static var _testStore: PinsetStore?
@@ -68,7 +71,8 @@ public final class DynamicPinning {
     ///   - signingPublicKey: The ECDSA P-256 public key as a Base64-encoded string (SPKI format) used to verify JWS tokens
     ///   - pinningServiceURL: The URL of the Dynapins fingerprint service
     ///   - domains: Array of domains to pin (e.g., ["api.example.com", "cdn.example.com"])
-    ///   - includeBackupPins: If `true`, the SDK will request both primary and backup (intermediate) pins from the server. Defaults to `false`.
+    ///   - includeBackupPins: Deprecated no-op, kept for source compatibility. The server always
+    ///     sends leaf + intermediate pins and only the leaf pin authorizes. Defaults to `false`.
     ///   - completion: Optional completion handler called when initialization finishes (success count, failure count)
     @available(iOS 14.0, macOS 10.15, *)
     public static func initialize(
@@ -214,9 +218,19 @@ public final class DynamicPinning {
             completion?(0, 0)
             return
         }
-        
+
+        // Coalesce every caller (manual refresh, retry after a pin mismatch, session()) into
+        // one in-flight fetch. A waiter is completed with the result of that fetch instead of
+        // starting a second one.
+        guard beginRefresh() else {
+            if let completion {
+                addRefreshWaiter(completion)
+            }
+            return
+        }
+
         DispatchQueue.global(qos: .utility).async {
-            startRefresh(completion: completion)
+            performFetchPinsForAllDomains(completion: completion)
         }
     }
 
@@ -271,30 +285,42 @@ public final class DynamicPinning {
 
         DispatchQueue.global(qos: .utility).async {
             guard lifecycle.shouldRefresh(configuredDomains: config.domains) else { return }
-            guard !isRefreshInProgress() else { return }
-            startRefresh(completion: nil)
+            guard beginRefresh() else { return }
+            performFetchPinsForAllDomains(completion: nil)
         }
     }
 
-    /// Starts a refresh and tracks it as in flight.
-    private static func startRefresh(completion: ((Int, Int) -> Void)?) {
-        beginRefresh()
-        performFetchPinsForAllDomains(completion: completion)
-    }
-
-    private static func isRefreshInProgress() -> Bool {
-        return queue.sync { _activeRefreshCount > 0 }
-    }
-
-    private static func beginRefresh() {
-        queue.sync(flags: .barrier) {
-            _activeRefreshCount += 1
+    /// Marks a refresh in flight. Returns `false` when one is already running.
+    private static func beginRefresh() -> Bool {
+        return queue.sync(flags: .barrier) {
+            guard _activeRefreshCount == 0 else { return false }
+            _activeRefreshCount = 1
+            return true
         }
     }
 
-    private static func endRefresh() {
+    /// Queues a completion to run when the in-flight refresh finishes.
+    private static func addRefreshWaiter(_ completion: @escaping (Int, Int) -> Void) {
         queue.sync(flags: .barrier) {
-            _activeRefreshCount = max(0, _activeRefreshCount - 1)
+            _refreshWaiters.append(completion)
+        }
+    }
+
+    /// Clears the in-flight marker and completes the caller plus every waiter.
+    private static func finishRefresh(
+        success: Int,
+        failure: Int,
+        completion: ((Int, Int) -> Void)?
+    ) {
+        let waiters = queue.sync(flags: .barrier) { () -> [(Int, Int) -> Void] in
+            let pending = _refreshWaiters
+            _refreshWaiters.removeAll()
+            _activeRefreshCount = 0
+            return pending
+        }
+        completion?(success, failure)
+        for waiter in waiters {
+            waiter(success, failure)
         }
     }
 
@@ -304,8 +330,7 @@ public final class DynamicPinning {
     private static func performFetchPinsForAllDomains(completion: ((Int, Int) -> Void)? = nil) {
         guard let config = configuration, let lifecycle = lifecycle else {
             NSLog("[DynamicPinning] Cannot fetch pins - SDK not initialized")
-            endRefresh()
-            completion?(0, 0)
+            finishRefresh(success: 0, failure: 0, completion: completion)
             return
         }
 
@@ -351,7 +376,11 @@ public final class DynamicPinning {
                             receivedIat: payload.iat
                         ) {
                         case .accepted:
-                            sessionDelegate?.updatePins(forDomain: domain, pins: payload.pins)
+                            sessionDelegate?.updatePins(
+                                forDomain: domain,
+                                pins: payload.pins,
+                                expiresAt: Date(timeIntervalSince1970: TimeInterval(payload.exp))
+                            )
                             counterLock.lock()
                             successCount += 1
                             counterLock.unlock()
@@ -383,9 +412,8 @@ public final class DynamicPinning {
             if successCount > 0 {
                 lifecycle.recordRefresh()
             }
-            endRefresh()
             NSLog("[DynamicPinning] Pin refresh complete: \(successCount) succeeded, \(failureCount) failed")
-            completion?(successCount, failureCount)
+            finishRefresh(success: successCount, failure: failureCount, completion: completion)
         }
     }
 
@@ -398,7 +426,11 @@ public final class DynamicPinning {
     ) {
         for domain in domains {
             guard let pinset = lifecycle.verifiedPinset(forDomain: domain) else { continue }
-            delegate.updatePins(forDomain: domain, pins: pinset.pins)
+            delegate.updatePins(
+                forDomain: domain,
+                pins: pinset.pins,
+                expiresAt: pinset.expiresAt
+            )
         }
     }
 
@@ -406,8 +438,11 @@ public final class DynamicPinning {
     ///
     /// The bundled fallback is only a cold-start bridge: a valid Keychain pinset always wins.
     /// Each fallback JWS is verified with the normal `CryptoService` path (ES256, `exp`,
-    /// `iat` skew and domain), then passed through `PinsetLifecycle` so **Anti-rollback**
-    /// applies to it as well. Any failure leaves the domain unpinned (fail-closed).
+    /// `iat` skew and domain). It is applied in memory without consulting the anti-rollback
+    /// marker and without overwriting the stored JWS: the bundled token is necessarily older
+    /// than any token fetched at runtime, and rejecting it would defeat its offline purpose.
+    /// The next successful network refresh still wins on `iat` and replaces the stored set.
+    /// Any failure leaves the domain unpinned (fail-closed).
     private static func bootstrapFallbackPinsets(
         into delegate: PinningSessionDelegate,
         lifecycle: PinsetLifecycle,
@@ -433,19 +468,12 @@ public final class DynamicPinning {
                     continue
                 }
 
-                switch lifecycle.accept(
-                    domain: domain,
-                    jws: jws,
-                    receivedIat: payload.iat
-                ) {
-                case .accepted:
-                    delegate.updatePins(forDomain: domain, pins: payload.pins)
-                    NSLog("[DynamicPinning] ✅ Bootstrapped fallback pinning for: \(domain)")
-
-                case .rejectedStaleIat(let stored, let received):
-                    NSLog("[DynamicPinning] ⚠️ Rejected stale fallback pinset for \(domain): " +
-                          "iat \(received) < \(stored)")
-                }
+                delegate.updatePins(
+                    forDomain: domain,
+                    pins: payload.pins,
+                    expiresAt: Date(timeIntervalSince1970: TimeInterval(payload.exp))
+                )
+                NSLog("[DynamicPinning] ✅ Bootstrapped fallback pinning for: \(domain)")
             } catch {
                 // Fail closed: the domain stays unpinned and requests to it are rejected.
                 NSLog("[DynamicPinning] ⚠️ Rejected fallback pinset for \(domain): \(error)")
@@ -564,6 +592,7 @@ public final class DynamicPinning {
             _sessionDelegate = nil
             _lifecycle = nil
             _activeRefreshCount = 0
+            _refreshWaiters.removeAll()
             _observabilityHandler = nil
             _observeOnly = false
             _testStore = InMemoryPinsetStore()

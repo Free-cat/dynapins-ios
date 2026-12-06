@@ -6,13 +6,13 @@ import Foundation
 /// produced at build time by requesting each configured domain from the live service with
 /// `GET /v1/pins?domain=<domain>&fallback=1`.
 ///
-/// The file format is a single JSON object mapping a configured domain (or wildcard pattern)
-/// to its compact JWS string:
+/// The file format is a single JSON object mapping a configured host to its compact JWS string.
+/// Wildcard keys are not supported: pin sets are minted for concrete hosts.
 ///
 /// ```json
 /// {
 ///   "api.example.com": "eyJhbGciOiJFUzI1NiIsImtpZCI6Ii4uLiJ9.eyJkb21haW4iOi...",
-///   "*.cdn.example.com": "eyJhbGciOiJFUzI1NiIsImtpZCI6Ii4uLiJ9.eyJkb21haW4iOi..."
+///   "cdn.example.com": "eyJhbGciOiJFUzI1NiIsImtpZCI6Ii4uLiJ9.eyJkb21haW4iOi..."
 /// }
 /// ```
 ///

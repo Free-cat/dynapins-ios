@@ -263,9 +263,9 @@ final class NetworkServiceTests: XCTestCase {
         XCTAssertEqual(domainParam?.value, "api.example.com")
     }
     
-    func testFetchFingerprintIncludesBackupPinsParameter() {
+    func testIncludeBackupPinsArgumentIsANoOp() {
         // Given
-        let expectation = self.expectation(description: "Request includes backup pins param")
+        let expectation = self.expectation(description: "Deprecated backup-pins argument is ignored")
         var capturedRequest: URLRequest?
         
         MockURLProtocol.requestHandler = { request in
@@ -301,8 +301,7 @@ final class NetworkServiceTests: XCTestCase {
         let components = URLComponents(url: url, resolvingAgainstBaseURL: false)
         let backupParam = components?.queryItems?.first { $0.name == "include-backup-pins" }
         
-        XCTAssertNotNil(backupParam, "Should include 'include-backup-pins' query parameter")
-        XCTAssertEqual(backupParam?.value, "true")
+        XCTAssertNil(backupParam, "The deprecated argument must not change the wire request")
     }
     
     func testFetchFingerprintWithoutBackupPinsParameter() {
@@ -343,9 +342,30 @@ final class NetworkServiceTests: XCTestCase {
         let components = URLComponents(url: url, resolvingAgainstBaseURL: false)
         let backupParam = components?.queryItems?.first { $0.name == "include-backup-pins" }
         
-        XCTAssertNil(backupParam, "Should NOT include 'include-backup-pins' when false")
+        XCTAssertNil(backupParam, "The deprecated argument must not change the wire request")
     }
     
+    func testOversizedPinResponseIsRejected() {
+        let expectation = self.expectation(description: "Oversized body is rejected")
+        MockURLProtocol.requestHandler = { request in
+            let url = request.url!
+            let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            return (response, Data(repeating: 0x41, count: NetworkService.maxResponseBytes + 1))
+        }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MockURLProtocol.self]
+        let service = NetworkService(serviceURL: testServiceURL, session: URLSession(configuration: config))
+
+        service.fetchFingerprint(forDomain: "example.com", includeBackupPins: false) { result in
+            if case .failure = result {
+                expectation.fulfill()
+            }
+        }
+
+        wait(for: [expectation], timeout: 1.0)
+    }
+
     // MARK: - HTTP Headers Tests
     
     func testFetchFingerprintIncludesAcceptHeader() {

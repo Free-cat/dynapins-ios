@@ -35,6 +35,23 @@ public class PinningURLSession {
         return dataTask(with: URLRequest(url: url), completionHandler: completionHandler)
     }
     
+    /// Async/await convenience over the pinning data task.
+    @available(iOS 15.0, macOS 12.0, *)
+    public func data(from url: URL) async throws -> (Data, URLResponse) {
+        return try await withCheckedThrowingContinuation { continuation in
+            let task = dataTask(with: url) { data, response, error in
+                if let error {
+                    continuation.resume(throwing: error)
+                } else if let data, let response {
+                    continuation.resume(returning: (data, response))
+                } else {
+                    continuation.resume(throwing: URLError(.badServerResponse))
+                }
+            }
+            task.resume()
+        }
+    }
+
     /// Creates a smart data task that automatically retries with fresh pins on a pin mismatch
     public func dataTask(with request: URLRequest, completionHandler: @escaping (Data?, URLResponse?, Error?) -> Void) -> URLSessionDataTask {
         let requestID = requestIdentifier(for: request)

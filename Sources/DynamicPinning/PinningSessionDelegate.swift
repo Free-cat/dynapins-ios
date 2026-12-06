@@ -57,7 +57,15 @@ final class PinningSessionDelegate: NSObject, URLSessionDelegate {
     /// Only pins that were verified in this process (or re-verified from a stored JWS by
     /// `PinsetLifecycle`) are ever placed here. There is deliberately no unverified store
     /// fallback: a host without a verified pinset fails closed.
-    private var pinsByPattern: [String: Set<String>] = [:]
+    private struct PinnedPins {
+        let pins: Set<String>
+        let expiresAt: Date
+    }
+
+    private var pinsByPattern: [String: PinnedPins] = [:]
+
+    /// Clock used to expire in-memory pinsets. Overridable in tests.
+    var now: () -> Date = Date.init
 
     /// Optional observability hook. Guarded by `lock`; invoked outside it.
     private var observabilityHandler: ((PinningEvent) -> Void)?
@@ -147,14 +155,15 @@ final class PinningSessionDelegate: NSObject, URLSessionDelegate {
     /// - Parameters:
     ///   - domain: The domain or wildcard pattern the pins were issued for.
     ///   - pins: Base64-encoded SHA-256 SPKI pins.
-    func updatePins(forDomain domain: String, pins: [String]) {
+    ///   - expiresAt: The moment after which these pins must no longer authorize a connection.
+    func updatePins(forDomain domain: String, pins: [String], expiresAt: Date = .distantFuture) {
         guard !pins.isEmpty else {
             NSLog("[DynamicPinning] Ignoring empty pinset for: \(domain)")
             return
         }
         let pattern = Self.normalize(domain)
         lock.lock()
-        pinsByPattern[pattern] = Set(pins)
+        pinsByPattern[pattern] = PinnedPins(pins: Set(pins), expiresAt: expiresAt)
         lock.unlock()
         NSLog("[DynamicPinning] Stored \(pins.count) pin(s) for: \(pattern)")
     }
@@ -253,10 +262,12 @@ final class PinningSessionDelegate: NSObject, URLSessionDelegate {
         }
 
         lock.lock()
-        let inMemoryPins = pinsByPattern[pattern]
+        let pinned = pinsByPattern[pattern]
         lock.unlock()
 
-        guard let pins = inMemoryPins, !pins.isEmpty else {
+        // An expired pinset must not authorize anything, even in a long-running process
+        // that never reloads from the Keychain.
+        guard let pinned, !pinned.pins.isEmpty, pinned.expiresAt > now() else {
             return .deny(reason: .noPinset)
         }
 
@@ -264,7 +275,7 @@ final class PinningSessionDelegate: NSObject, URLSessionDelegate {
             return .deny(reason: .pinMismatch)
         }
 
-        return pins.contains(leafPin) ? .allow : .deny(reason: .pinMismatch)
+        return pinned.pins.contains(leafPin) ? .allow : .deny(reason: .pinMismatch)
     }
 
     // MARK: - URLSessionDelegate

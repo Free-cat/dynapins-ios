@@ -155,7 +155,9 @@ final class PinsetLifecycle {
     ///
     /// True when there has never been a successful refresh, when the last one is older than
     /// `refreshInterval`, or when any configured pinset is missing, expired, unverifiable, or
-    /// expires within `expiryRefreshWindow`.
+    /// close to expiry. The "close" window scales with the token lifetime (a third of it,
+    /// capped at `expiryRefreshWindow` and floored at one minute), so short-lived server tokens
+    /// do not schedule a fetch on every `session()` call.
     ///
     /// - Parameters:
     ///   - configuredDomains: Domains the app asked to pin.
@@ -168,8 +170,10 @@ final class PinsetLifecycle {
                 guard let pinset = verifiedPinset(forDomain: domain) else {
                     return true
                 }
-                if pinset.expiresAt <= current ||
-                    pinset.expiresAt.timeIntervalSince(current) <= expiryRefreshWindow {
+                let lifetime = max(1, pinset.expiresAt.timeIntervalSince1970 - Double(pinset.iat))
+                let window = min(expiryRefreshWindow, max(60, lifetime / 3))
+                let remaining = pinset.expiresAt.timeIntervalSince(current)
+                if remaining <= window {
                     return true
                 }
             }

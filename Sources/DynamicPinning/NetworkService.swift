@@ -50,6 +50,9 @@ internal final class NetworkService {
     
     private let serviceURL: URL
     private let session: URLSession
+
+    /// Upper bound for a pin response body. A signed pin set is a few kilobytes at most.
+    static let maxResponseBytes = 64 * 1024
     
     /// Creates a new network service instance.
     ///
@@ -71,14 +74,11 @@ internal final class NetworkService {
         includeBackupPins: Bool,
         completion: @escaping (Result<String, NetworkError>) -> Void
     ) {
-        // Construct the URL with the domain query parameter
+        // Construct the URL with the domain query parameter. `includeBackupPins` is kept for
+        // source compatibility but is a no-op: the server always sends leaf + intermediate and
+        // only the leaf pin can authorize a connection.
         var components = URLComponents(url: serviceURL, resolvingAgainstBaseURL: false)
-        var queryItems = [URLQueryItem(name: "domain", value: domain)]
-
-        if includeBackupPins {
-            queryItems.append(URLQueryItem(name: "include-backup-pins", value: "true"))
-        }
-
+        let queryItems = [URLQueryItem(name: "domain", value: domain)]
         components?.queryItems = queryItems
         
         guard let url = components?.url else {
@@ -110,9 +110,20 @@ internal final class NetworkService {
                 completion(.failure(.invalidStatusCode(httpResponse.statusCode)))
                 return
             }
-            
+
+            // The pin fetch is deliberately not certificate-pinned (only the JWS protects it),
+            // so a hostile network must not be able to make the app buffer an unbounded body.
+            if httpResponse.expectedContentLength > NetworkService.maxResponseBytes {
+                completion(.failure(.invalidResponse))
+                return
+            }
+
             // Check for data
             guard let data = data else {
+                completion(.failure(.invalidResponse))
+                return
+            }
+            guard data.count <= NetworkService.maxResponseBytes else {
                 completion(.failure(.invalidResponse))
                 return
             }

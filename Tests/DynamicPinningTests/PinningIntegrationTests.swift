@@ -122,6 +122,43 @@ final class PinningIntegrationTests: XCTestCase {
         XCTAssertTrue(requestSuccess, "Request should succeed with valid pinning")
     }
     
+    func testMultipleConfiguredDomainsArePinned() throws {
+        guard !shouldSkipTests else {
+            throw XCTSkip("Integration tests skipped - environment not configured")
+        }
+        guard let pinningServiceURL, let signingPublicKey, let testDomain else {
+            XCTFail("Test configuration missing")
+            return
+        }
+
+        let domains = [testDomain, "www.\(testDomain)"]
+        let initExpectation = expectation(description: "SDK initialized for multiple domains")
+        var successCount = 0
+
+        DynamicPinning.initialize(
+            signingPublicKey: signingPublicKey,
+            pinningServiceURL: pinningServiceURL,
+            domains: domains
+        ) { success, _ in
+            successCount = success
+            initExpectation.fulfill()
+        }
+        wait(for: [initExpectation], timeout: 30.0)
+        XCTAssertEqual(successCount, domains.count, "Every configured domain must get a pinset")
+
+        let session = DynamicPinning.session()
+        for host in domains {
+            let requestExpectation = expectation(description: "Pinned request to \(host)")
+            var requestError: Error?
+            session.dataTask(with: URL(string: "https://\(host)")!) { _, _, error in
+                requestError = error
+                requestExpectation.fulfill()
+            }.resume()
+            wait(for: [requestExpectation], timeout: 30.0)
+            XCTAssertNil(requestError, "Pinned request to \(host) failed: \(requestError?.localizedDescription ?? "")")
+        }
+    }
+
     func testRealHTTPSRequest() throws {
         guard !shouldSkipTests else {
             throw XCTSkip("Integration tests skipped - environment not configured")

@@ -7,10 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Planned
-- Certificate transparency log checks
-- Performance metrics collection
-- Custom validation policies
+### Fixed
+- Bundled fallback pins are applied in memory when the stored token has expired, instead of being
+  rejected by the anti-rollback marker. This restores the offline cold-start path.
+- In-memory pinsets now expire: a long-running process stops authorizing an expired set.
+- All refresh triggers (manual, session, pin mismatch) coalesce into one in-flight fetch.
+- The refresh window scales with the token lifetime, so 1-hour server tokens no longer schedule a
+  fetch on every `session()` call.
+- `includeBackupPins` is now a true no-op on the wire; only the leaf pin ever authorizes.
+- Pin responses larger than 64 KiB are rejected before JSON decoding.
+
+### Added
+- `PinningURLSession.data(from:)` async/await API on iOS 15+.
+
+### Docs
+- Document concrete fetch hosts, key rotation, the deprecated backup-pins argument and the
+  offline fallback.
 
 ## [0.3.0] - 2026-12-06
 

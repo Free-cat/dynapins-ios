@@ -29,6 +29,23 @@ final class PinningSessionDelegateTests: XCTestCase {
         XCTAssertEqual(decision, .deny)
     }
 
+    func testExpiredInMemoryPinsDenyUntilRefreshed() {
+        let delegate = PinningSessionDelegate(configuredDomains: ["api.example.com"])
+        delegate.now = { Date(timeIntervalSince1970: 1_000) }
+        delegate.updatePins(
+            forDomain: "api.example.com",
+            pins: [SPKIFixtures.leafPin],
+            expiresAt: Date(timeIntervalSince1970: 999)
+        )
+
+        let decision = delegate.decision(
+            forHost: "api.example.com",
+            chain: [SPKIFixtures.leaf, SPKIFixtures.intermediate]
+        )
+
+        XCTAssertEqual(decision, .deny, "An expired pinset must not authorize a long-running process")
+    }
+
     func testMatchingLeafPinIsAuthorized() {
         let delegate = PinningSessionDelegate(configuredDomains: ["api.example.com"])
         delegate.updatePins(forDomain: "api.example.com", pins: [SPKIFixtures.leafPin])

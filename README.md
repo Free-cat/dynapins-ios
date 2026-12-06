@@ -94,7 +94,7 @@ session.dataTask(with: URL(string: "https://api.example.com/data")!) { data, res
 }.resume()
 ```
 
-### 3. Async/Await
+### 3. Async/Await (iOS 15+)
 
 ```swift
 let session = DynamicPinning.session()
@@ -190,26 +190,59 @@ DynamicPinning.initialize(
     pinningServiceURL: serviceURL,
     domains: [
         "api.example.com",      // Exact match
-        "cdn.example.com",      // Concrete host; list each host you actually call
-        "*.internal.example.com"
+        "cdn.example.com"       // Concrete host; list each host you actually call
     ]
 ) { successCount, failureCount in
     print("✅ Success: \(successCount), ❌ Failed: \(failureCount)")
 }
 ```
 
-### Include Backup Pins
+Wildcard patterns are only used to validate a JWS `domain` claim. They cannot be fetched as
+pins for a concrete host, so configure every host the app connects to explicitly.
+
+### Key Rotation
 
 ```swift
 DynamicPinning.initialize(
-    signingPublicKey: publicKey,
+    signingPublicKeys: [currentKey, nextKey],
     pinningServiceURL: serviceURL,
-    domains: domains,
-    includeBackupPins: true  // Include backup pins for certificate rotation
-) { successCount, failureCount in
-    // Handle result
+    domains: domains
+)
+```
+
+The SDK selects the verification key by the JWS `kid`. Ship the next key before the server starts
+signing with it.
+
+### Deprecated: Backup Pins
+
+`includeBackupPins` is accepted for source compatibility but does nothing. The server always sends
+leaf and intermediate pins; only the leaf pin can authorize a connection.
+
+## Offline fallback
+
+Bake one signed token per concrete host at build time:
+
+```bash
+curl -s "https://pins.example.com/v1/pins?domain=api.example.com&fallback=1" \
+  | jq -r .jws
+```
+
+Put the result in `PinsFallback.json` in the app bundle:
+
+```json
+{
+  "api.example.com": "eyJhbGciOiJFUzI1NiIsImtpZCI6..."
 }
 ```
+
+The SDK verifies every bundled token with the same ES256 trust anchors. When the stored token has
+expired and the network is unavailable, the fallback is applied in memory; it never overwrites the
+stored token or lowers the anti-rollback marker.
+
+## Observability and observe-only
+
+`setObservabilityHandler` receives `PinningEvent.success` / `.failure(host:reason:)` for every
+configured host. `setObserveOnly(true)` logs instead of blocking and is ignored in release builds.
 
 ## Testing
 
