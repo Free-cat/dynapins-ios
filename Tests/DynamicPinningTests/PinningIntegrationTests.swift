@@ -134,7 +134,7 @@ final class PinningIntegrationTests: XCTestCase {
             return
         }
         
-        // Initialize SDK with TrustKit pinning (wait for completion)
+        // Initialize the SDK with leaf-strict SPKI pinning (wait for completion)
         let initExpectation = self.expectation(description: "SDK initialized")
         DynamicPinning.initialize(
             signingPublicKey: signingPublicKey,
@@ -146,7 +146,7 @@ final class PinningIntegrationTests: XCTestCase {
         }
         wait(for: [initExpectation], timeout: 30.0)
         
-        // Get session - TrustKit is configured and will validate SSL
+        // Get session - the delegate validates TLS and the leaf SPKI pin
         let session = DynamicPinning.session()
         let requestURL = URL(string: "https://\(testDomain)")!
         let expectation = self.expectation(description: "HTTPS request")
@@ -168,7 +168,7 @@ final class PinningIntegrationTests: XCTestCase {
         XCTAssertNil(requestError, "HTTPS request should succeed with valid pinned certificate")
         XCTAssertNotNil(httpStatusCode, "Should receive HTTP response")
         
-        NSLog("[Test] ✅ Real HTTPS request to \(testDomain) succeeded with TrustKit pinning")
+        NSLog("[Test] ✅ Real HTTPS request to \(testDomain) succeeded with Dynapins pinning")
     }
     
     func testCertificateRotationScenario() throws {

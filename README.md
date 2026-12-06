@@ -117,7 +117,7 @@ That's it! 🎉
 └─────────────────┘                                   │
        │  3. Verify JWS signature (ES256)             │
        │◀─────────────────────────────────────────────┘
-       │  4. Configure TrustKit with validated pins
+       │  4. Store verified JWS; apply leaf-strict SPKI pins
        ▼
 ┌─────────────────┐
 │  HTTPS Request  │ ── 5. TLS Handshake + Pin Validation ──▶ ✅ or ❌
@@ -130,9 +130,9 @@ That's it! 🎉
 
 **Key Points:**
 - SDK fetches JWS-signed pins from your backend
-- Verifies JWS signature using embedded ES256 public key  
-- Configures TrustKit for SSL validation
-- Automatically retries on SSL failure (refreshes pins once per request)
+- Verifies the JWS signature with the ES256 keys embedded in the app
+- Installs a URLSessionDelegate that pins the leaf certificate's SPKI and fails closed
+- Automatically retries on a pin mismatch after refreshing pins once per request
 
 ## Backend Setup
 
@@ -315,15 +315,16 @@ There is no JOSESwift, TrustKit, or other third-party runtime dependency.
 │         └────────────┬───────────────┘               │
 │                      ▼                               │
 │            ┌──────────────────┐                     │
-│            │ TrustKitManager  │                     │
-│            │ (Configure pins) │                     │
+│            │ PinsetLifecycle  │                     │
+│            │ (verify/persist) │                     │
 │            └──────────────────┘                     │
 │                      │                               │
 └──────────────────────┼───────────────────────────────┘
                        ▼
-              ┌─────────────────┐
-              │ TrustKit (SSL)  │
-              └─────────────────┘
+           ┌─────────────────────────┐
+           │ PinningSessionDelegate  │
+           │ (leaf SPKI pin + TLS)   │
+           └─────────────────────────┘
                        │
                        ▼
               ┌─────────────────┐
@@ -349,14 +350,15 @@ A: Yes, if they use URLSession internally. Pass `DynamicPinning.session()` to th
 A: On first access and when SSL validation fails. You can also call `refreshPins()` manually.
 
 **Q: What about certificate rotation?**  
-A: Enable `includeBackupPins: true` to fetch backup pins for seamless rotation.
+A: Ship the next signing key in `signingPublicKeys` before the server starts using it; pinsets are
+matched by `kid`. Certificate pin rotation happens server-side without an app update.
 
 ## Troubleshooting
 
 ### SSL Pinning Fails
 
 ```
-❌ [DynamicPinning] TrustKit validation failed for: api.example.com
+❌ [DynamicPinning] pinning rejected api.example.com (pin_mismatch)
 ```
 
 **Solutions:**

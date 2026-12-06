@@ -76,7 +76,9 @@ public class PinningURLSession {
                         NSLog("[DynamicPinning] 🔄 Retrying request with fresh pins...")
                         
                         // After pins are refreshed, retry the request
-                        let retryTask = self.underlyingSession.dataTask(with: request) { retryData, retryResponse, retryError in
+                        let retryTask = self.underlyingSession.dataTask(
+                            with: request
+                        ) { retryData, retryResponse, retryError in
                             if let retryError = retryError {
                                 NSLog("[DynamicPinning] ❌ Retry failed: \(retryError.localizedDescription)")
                             } else {

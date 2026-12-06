@@ -19,10 +19,10 @@ private func parseTLV(_ der: [UInt8], _ start: Int, _ end: Int) -> TLV? {
     var len = Int(der[i])
     i += 1
     if len & 0x80 != 0 {
-        let n = len & 0x7F
-        guard (1...4).contains(n), i + n <= end else { return nil }
+        let lengthBytes = len & 0x7F
+        guard (1...4).contains(lengthBytes), i + lengthBytes <= end else { return nil }
         len = 0
-        for _ in 0..<n {
+        for _ in 0..<lengthBytes {
             len = (len << 8) | Int(der[i])
             i += 1
         }
@@ -46,15 +46,15 @@ func spkiDER(_ cert: SecCertificate) -> Data? {
           let tbs = parseTLV(der, outer.body.lowerBound, outer.body.upperBound), tbs.tag == 0x30 else {
         return nil
     }
-    var p = tbs.body.lowerBound
-    if let v = parseTLV(der, p, tbs.body.upperBound), v.tag == 0xA0 {
-        p = v.whole.upperBound
+    var offset = tbs.body.lowerBound
+    if let versionField = parseTLV(der, offset, tbs.body.upperBound), versionField.tag == 0xA0 {
+        offset = versionField.whole.upperBound
     }
     for _ in 0..<5 {
-        guard let f = parseTLV(der, p, tbs.body.upperBound) else { return nil }
-        p = f.whole.upperBound
+        guard let field = parseTLV(der, offset, tbs.body.upperBound) else { return nil }
+        offset = field.whole.upperBound
     }
-    guard let spki = parseTLV(der, p, tbs.body.upperBound), spki.tag == 0x30 else { return nil }
+    guard let spki = parseTLV(der, offset, tbs.body.upperBound), spki.tag == 0x30 else { return nil }
     return Data(der[spki.whole])
 }
 

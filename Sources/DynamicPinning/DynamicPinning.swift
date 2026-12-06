@@ -127,7 +127,10 @@ public final class DynamicPinning {
             #if DEBUG
             // In DEBUG builds, crash if already initialized
             if _configuration != nil {
-                preconditionFailure("DynamicPinning.initialize() called more than once. The SDK can only be initialized once per app lifecycle.")
+                preconditionFailure(
+                    "DynamicPinning.initialize() called more than once. " +
+                    "The SDK can only be initialized once per app lifecycle."
+                )
             }
             #else
             // In RELEASE builds, log and ignore
@@ -439,7 +442,8 @@ public final class DynamicPinning {
                     NSLog("[DynamicPinning] ✅ Bootstrapped fallback pinning for: \(domain)")
 
                 case .rejectedStaleIat(let stored, let received):
-                    NSLog("[DynamicPinning] ⚠️ Rejected stale fallback pinset for \(domain): iat \(received) < \(stored)")
+                    NSLog("[DynamicPinning] ⚠️ Rejected stale fallback pinset for \(domain): " +
+                          "iat \(received) < \(stored)")
                 }
             } catch {
                 // Fail closed: the domain stays unpinned and requests to it are rejected.
@@ -473,16 +477,18 @@ public final class DynamicPinning {
     private static func warnIfServiceHostIsProtected(serviceURL: URL, domains: [String]) {
         guard let host = serviceURL.host?.lowercased() else { return }
         for pattern in domains {
-            let p = pattern.lowercased()
+            let normalizedPattern = pattern.lowercased()
             let matches: Bool
-            if p.hasPrefix("*.") {
-                let suffix = String(p.dropFirst(2))
+            if normalizedPattern.hasPrefix("*.") {
+                let suffix = String(normalizedPattern.dropFirst(2))
                 matches = host == suffix || host.hasSuffix("." + suffix)
             } else {
-                matches = host == p
+                matches = host == normalizedPattern
             }
             if matches {
-                NSLog("[DynamicPinning] ⚠️ pinningServiceURL host '\(host)' is also a protected domain '\(pattern)'. Use a separate domain so TLS connection reuse cannot bypass pinning.")
+                NSLog("[DynamicPinning] ⚠️ pinningServiceURL host '\(host)' is also a protected " +
+                      "domain '\(pattern)'. Use a separate domain so TLS connection reuse cannot " +
+                      "bypass pinning.")
                 return
             }
         }
@@ -507,7 +513,10 @@ public final class DynamicPinning {
     @available(iOS 14.0, macOS 10.15, *)
     public static func session() -> PinningURLSession {
         guard let delegate = sessionDelegate else {
-            preconditionFailure("DynamicPinning.session() called before initialize(). You must call initialize(publicKey:serviceURL:domains:) first.")
+            preconditionFailure(
+                "DynamicPinning.session() called before initialize(). " +
+                "You must call initialize(publicKey:serviceURL:domains:) first."
+            )
         }
 
         // Opportunistically refresh stale or soon-to-expire pinsets, off the caller's thread.

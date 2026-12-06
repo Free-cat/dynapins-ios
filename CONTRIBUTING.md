@@ -54,7 +54,7 @@ Request fails with SSL pinning error
 
 **Logs:**
 ```
-[DynamicPinning] ❌ TrustKit validation failed for: api.example.com
+[DynamicPinning] pinning rejected api.example.com (pin_mismatch)
 ```
 ```
 
@@ -110,10 +110,15 @@ dynapins-ios/
 ├── Sources/
 │   └── DynamicPinning/
 │       ├── DynamicPinning.swift        # Public API
+│       ├── Configuration.swift         # Configuration model
 │       ├── NetworkService.swift        # Pin fetching
-│       ├── CryptoService.swift         # JWS verification
-│       ├── TrustKitManager.swift       # TrustKit config
-│       ├── TrustKitURLSessionDelegate.swift  # SSL validation
+│       ├── CryptoService.swift         # JWS + ES256 verification
+│       ├── PinsetLifecycle.swift       # Anti-rollback + persistence
+│       ├── PinsetStore.swift           # Keychain JWS-at-rest store
+│       ├── FallbackPinset.swift        # Bundled fallback tokens
+│       ├── PinningSessionDelegate.swift # Leaf SPKI pin + TLS validation
+│       ├── SPKI.swift                  # DER/SPKI parsing and hashing
+│       ├── Observability.swift         # Events and logging
 │       └── PinningURLSession.swift     # Retry logic
 ├── Tests/
 │   └── DynamicPinningTests/
@@ -274,7 +279,7 @@ Closes #42
 ```
 
 ```
-fix: race condition in TrustKitManager
+fix: race condition in pinset persistence
 
 Thread-safe access to currentConfiguration using dispatch queue
 with barrier flags.
@@ -290,7 +295,7 @@ Includes common SSL pinning errors and solutions.
 
 - `crypto`: CryptoService
 - `network`: NetworkService
-- `trustkit`: TrustKit integration
+- `crypto`: JWS/ES256 verification and SPKI hashing
 - `retry`: Retry logic
 - `tests`: Test-related changes
 
