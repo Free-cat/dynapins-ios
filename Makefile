@@ -85,7 +85,7 @@ e2e-down:
 test: test-unit
 
 test-unit:
-	@if command -v xcbeautify >/dev/null 2>&1; then \
+	@if xcbeautify --version >/dev/null 2>&1; then \
 		swift test --filter DynamicPinningTests --skip PinningIntegrationTests 2>&1 | xcbeautify; \
 	else \
 		swift test --filter DynamicPinningTests --skip PinningIntegrationTests; \
@@ -95,7 +95,7 @@ test-unit:
 test-integration:
 	@set -a; source $(ENV_FILE); set +a; \
 	export TEST_SERVICE_URL="http://localhost:$${SERVER_PORT:-8080}/v1/pins"; \
-	if command -v xcbeautify >/dev/null 2>&1; then \
+	if xcbeautify --version >/dev/null 2>&1; then \
 		swift test --filter PinningIntegrationTests 2>&1 | xcbeautify; \
 	else \
 		swift test --filter PinningIntegrationTests; \
@@ -105,7 +105,7 @@ test-integration:
 test-all:
 	@set -a; source $(ENV_FILE); set +a; \
 	export TEST_SERVICE_URL="http://localhost:$${SERVER_PORT:-8080}/v1/pins"; \
-	if command -v xcbeautify >/dev/null 2>&1; then \
+	if xcbeautify --version >/dev/null 2>&1; then \
 		swift test 2>&1 | xcbeautify; \
 	else \
 		swift test; \
