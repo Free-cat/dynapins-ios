@@ -467,7 +467,7 @@ final class CryptoServiceTests: XCTestCase {
     }
     
     func testVerifyJWSWithInvalidAlgorithm() throws {
-        // Note: JOSESwift will reject non-ES256 algorithms during parsing
+        // Our parser rejects any algorithm other than ES256.
         // This test documents that behavior
         
         // Given - JWS with HS256 algorithm (header: {"alg":"HS256","typ":"JWT"})

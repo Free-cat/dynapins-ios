@@ -31,7 +31,7 @@ Add to your `Package.swift`:
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/Free-cat/dynapins-ios.git", from: "0.2.0")
+    .package(url: "https://github.com/Free-cat/dynapins-ios.git", from: "0.3.0")
 ]
 ```
 
@@ -43,7 +43,7 @@ Or in **Xcode**:
 ### CocoaPods
 
 ```ruby
-pod 'dynapins-ios', '~> 0.2.0'
+pod 'dynapins-ios', '~> 0.3.0'
 ```
 
 ## Quick Start
@@ -267,7 +267,7 @@ swift test --filter PinningIntegrationTests
 - **JWS Signature Verification**: All pins must be signed with your ES256 private key
 - **Domain Validation**: Payload domain must match the requested domain
 - **Fail-Closed Policy**: SSL errors for configured domains always block the connection
-- **No Downgrades**: Uses explicit URLSessionDelegate (TrustKit swizzling disabled)
+- **No Downgrades**: Uses explicit URLSessionDelegate and a leaf-strict SPKI match; no swizzling
 - **Wildcard Matching**: Secure wildcard support with proper validation
 
 ### Security Model
@@ -280,9 +280,9 @@ swift test --filter PinningIntegrationTests
 
 ### Cryptography
 
-- **Algorithm**: ES256 (ECDSA with P-256 and SHA-256)
-- **Signature Library**: JOSESwift
-- **SSL Pinning**: TrustKit
+- **Algorithm**: ES256 (ECDSA with P-256 and SHA-256), verified with CryptoKit
+- **Signature Format**: JWS compact serialization, raw `r||s` signature
+- **SSL Pinning**: Custom leaf-strict SPKI pinning on `URLSession`
 - **Key Format**: SPKI (SubjectPublicKeyInfo) in Base64
 
 ## Requirements
@@ -294,10 +294,8 @@ swift test --filter PinningIntegrationTests
 
 ## Dependencies
 
-This SDK uses battle-tested open-source libraries:
-
-- [**TrustKit**](https://github.com/datatheorem/TrustKit) - SSL certificate pinning (by Data Theorem)
-- [**JOSESwift**](https://github.com/airsidemobile/JOSESwift) - JWS signature verification
+**None.** The SDK depends only on Apple frameworks (`Foundation`, `Security`, `CryptoKit`).
+There is no JOSESwift, TrustKit, or other third-party runtime dependency.
 
 ## Architecture
 
@@ -403,12 +401,12 @@ We welcome contributions! Please see [CONTRIBUTING.md](CONTRIBUTING.md) for guid
 
 - 🐛 **Bug Reports**: [GitHub Issues](https://github.com/Free-cat/dynapins-ios/issues)
 - 💬 **Questions**: [GitHub Discussions](https://github.com/Free-cat/dynapins-ios/discussions)
-- 📧 **Security Issues**: security@example.com (private disclosure)
+- 🔐 **Security Issues**: use [GitHub private security advisories](https://github.com/Free-cat/dynapins-ios/security/advisories/new)
 
 ## Related Projects
 
 - [**Dynapins Server**](https://github.com/Free-cat/dynapins-server) - Go backend for serving signed pins
-- [**Dynapins Android**](https://github.com/Free-cat/dynapins-android) - Android SDK (coming soon)
+- [**Dynapins Android**](https://github.com/Free-cat/dynapins-android) - Android SDK
 
 ## License
 
@@ -416,9 +414,8 @@ This project is licensed under the MIT License - see [LICENSE](LICENSE) for deta
 
 ## Acknowledgments
 
-Built with these excellent open-source libraries:
-- [TrustKit](https://github.com/datatheorem/TrustKit) by Data Theorem
-- [JOSESwift](https://github.com/airsidemobile/JOSESwift) by Airside Mobile
+The design builds on the public JWS (RFC 7515) and SPKI pinning conventions. No third-party
+runtime code is bundled or linked.
 
 ---
 

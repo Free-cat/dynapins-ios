@@ -1,7 +1,5 @@
 import CryptoKit
 import Foundation
-import JOSESwift
-import Security
 
 /// Service for cryptographic operations including JWT verification and hashing.
 @available(iOS 14.0, macOS 10.15, *)
@@ -127,74 +125,91 @@ internal final class CryptoService {
     }
     
     // MARK: - Private Helper Methods
-    
-    private func parseJWS(_ jwsString: String) throws -> JWS {
-        guard let jws = try? JWS(compactSerialization: jwsString) else {
+
+    /// A parsed compact JWS, kept as raw parts so the signature can be checked over the
+    /// exact bytes that were signed.
+    private struct ParsedJWS {
+        let headerKid: String?
+        let payload: Data
+        let signingInput: Data
+        let signature: Data
+    }
+
+    private struct JWSHeader: Decodable {
+        let alg: String?
+        let kid: String?
+    }
+
+    private func parseJWS(_ jwsString: String) throws -> ParsedJWS {
+        let parts = jwsString.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 3,
+              let headerData = Self.base64URLDecode(String(parts[0])),
+              let payloadData = Self.base64URLDecode(String(parts[1])),
+              let signature = Self.base64URLDecode(String(parts[2])),
+              let header = try? JSONDecoder().decode(JWSHeader.self, from: headerData)
+        else {
             throw CryptoError.invalidJWSFormat
         }
-        
-        // Extract and log kid for observability; it also selects the trust anchor below
-        if let kid = jws.header.kid {
-            NSLog("[DynamicPinning] JWS token kid: \(kid)")
-        }
-        
-        // Verify algorithm is ES256
-        guard jws.header.algorithm == .ES256 else {
-            NSLog("[DynamicPinning] Expected ES256, got: \(jws.header.algorithm?.rawValue ?? "unknown")")
+
+        // Verify algorithm is ES256 before touching the key material.
+        guard header.alg == "ES256" else {
+            NSLog("[DynamicPinning] Expected ES256, got: \(header.alg ?? "unknown")")
             throw CryptoError.invalidAlgorithm
         }
-        
-        return jws
+
+        // An ES256 JWS signature is the raw 64-byte r||s value.
+        guard signature.count == 64 else {
+            throw CryptoError.invalidSignature
+        }
+
+        if let kid = header.kid {
+            NSLog("[DynamicPinning] JWS token kid: \(kid)")
+        }
+
+        let signingInput = Data((String(parts[0]) + "." + String(parts[1])).utf8)
+        return ParsedJWS(
+            headerKid: header.kid,
+            payload: payloadData,
+            signingInput: signingInput,
+            signature: signature
+        )
     }
-    
-    private func createVerifier(from publicKey: String) throws -> Verifier {
-        // Decode the ECDSA P-256 public key from Base64 (SPKI format)
+
+    /// Decodes a Base64URL segment, tolerating standard Base64 and omitted padding.
+    private static func base64URLDecode(_ value: String) -> Data? {
+        var normalized = value
+            .replacingOccurrences(of: "-", with: "+")
+            .replacingOccurrences(of: "_", with: "/")
+        let remainder = normalized.count % 4
+        if remainder != 0 {
+            normalized += String(repeating: "=", count: 4 - remainder)
+        }
+        return Data(base64Encoded: normalized)
+    }
+
+    private func p256PublicKey(from publicKey: String) throws -> P256.Signing.PublicKey {
         guard let publicKeyData = Data(base64Encoded: publicKey) else {
             NSLog("[DynamicPinning] Failed to decode public key from Base64")
             throw CryptoError.invalidPublicKey
         }
-        
-        // Create P256.Signing.PublicKey from DER (SPKI) representation using CryptoKit
-        let p256Key: P256.Signing.PublicKey
         do {
-            p256Key = try P256.Signing.PublicKey(derRepresentation: publicKeyData)
+            return try P256.Signing.PublicKey(derRepresentation: publicKeyData)
         } catch {
             NSLog("[DynamicPinning] Failed to create P256 key from DER: \(error)")
             throw CryptoError.invalidPublicKey
         }
-        
-        // Convert to SecKey using x963 representation for JOSESwift
-        let x963Data = p256Key.x963Representation
-        var secError: Unmanaged<CFError>?
-        let attributes: [String: Any] = [
-            kSecAttrKeyType as String: kSecAttrKeyTypeECSECPrimeRandom,
-            kSecAttrKeyClass as String: kSecAttrKeyClassPublic,
-            kSecAttrKeySizeInBits as String: 256
-        ]
-        
-        guard let secKey = SecKeyCreateWithData(x963Data as CFData, attributes as CFDictionary, &secError) else {
-            if let error = secError?.takeRetainedValue() {
-                NSLog("[DynamicPinning] Failed to create SecKey from x963: \(error)")
-            }
-            throw CryptoError.invalidPublicKey
-        }
-        
-        // Create EC public key verifier using JOSESwift
-        guard let verifier = Verifier(verifyingAlgorithm: .ES256, key: secKey) else {
-            NSLog("[DynamicPinning] Failed to create Verifier for ES256")
-            throw CryptoError.invalidPublicKey
-        }
-        
-        return verifier
     }
-    
-    private func verifySignature(jws: JWS, verifier: Verifier) throws -> Payload {
-        do {
-            return try jws.validate(using: verifier).payload
-        } catch {
-            NSLog("[DynamicPinning] JWS signature verification failed: \(error)")
+
+    private func verifySignature(jws: ParsedJWS, publicKey: String) throws -> Data {
+        let key = try p256PublicKey(from: publicKey)
+        guard let signature = try? P256.Signing.ECDSASignature(rawRepresentation: jws.signature) else {
+            throw CryptoError.invalidSignature
+        }
+        guard key.isValidSignature(signature, for: jws.signingInput) else {
+            NSLog("[DynamicPinning] JWS signature verification failed")
             throw CryptoError.signatureVerificationFailed
         }
+        return jws.payload
     }
 
     /// Verifies the signature against the first trust anchor that can validate it.
@@ -203,29 +218,27 @@ internal final class CryptoService {
     /// only it is tried, so a key that rotated in cannot mask a mismatched `kid`. When the `kid`
     /// is absent or unknown (for example a key that predates `kid`, or a client that has not yet
     /// learned the new key), every configured key is tried until one verifies. Fail closed.
-    private func verifySignature(jws: JWS, publicKeys: [String]) throws -> Payload {
+    private func verifySignature(jws: ParsedJWS, publicKeys: [String]) throws -> Data {
         let candidates = keyCandidates(from: publicKeys)
         guard !candidates.isEmpty else {
             NSLog("[DynamicPinning] No usable signing public key configured")
             throw CryptoError.invalidPublicKey
         }
 
-        if let headerKid = jws.header.kid,
+        if let headerKid = jws.headerKid,
            let selected = candidates.first(where: { $0.kid == headerKid }) {
             NSLog("[DynamicPinning] Selected signing key by kid: \(headerKid)")
-            let verifier = try createVerifier(from: selected.key)
-            return try verifySignature(jws: jws, verifier: verifier)
+            return try verifySignature(jws: jws, publicKey: selected.key)
         }
 
-        if let headerKid = jws.header.kid {
+        if let headerKid = jws.headerKid {
             NSLog("[DynamicPinning] No configured key matches kid '\(headerKid)'; trying all keys")
         }
 
         var lastError: Error = CryptoError.signatureVerificationFailed
         for candidate in candidates {
             do {
-                let verifier = try createVerifier(from: candidate.key)
-                return try verifySignature(jws: jws, verifier: verifier)
+                return try verifySignature(jws: jws, publicKey: candidate.key)
             } catch {
                 lastError = error
             }
@@ -243,13 +256,10 @@ internal final class CryptoService {
             return (publicKey, kid)
         }
     }
-    
-    private func decodePayload(_ payload: Payload) throws -> JWSPayload {
-        let payloadData = payload.data()
-        let decoder = JSONDecoder()
-        
+
+    private func decodePayload(_ payloadData: Data) throws -> JWSPayload {
         do {
-            return try decoder.decode(JWSPayload.self, from: payloadData)
+            return try JSONDecoder().decode(JWSPayload.self, from: payloadData)
         } catch {
             NSLog("[DynamicPinning] Failed to decode JWS payload: \(error)")
             throw CryptoError.missingClaims

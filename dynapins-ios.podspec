@@ -1,6 +1,6 @@
 Pod::Spec.new do |s|
   s.name             = 'dynapins-ios'
-  s.version          = '0.2.0'
+  s.version          = '0.3.0'
   s.summary          = 'Dynamic Certificate Pinning for iOS'
   s.description      = <<-DESC
     A lightweight iOS SDK for dynamic certificate pinning with JWS-based cryptographic verification.
@@ -16,8 +16,6 @@ Pod::Spec.new do |s|
   s.swift_version = '5.9'
 
   s.source_files = 'Sources/DynamicPinning/**/*.swift'
-  
-  s.dependency 'JOSESwift', '~> 2.4.0'
   
   s.frameworks = 'Foundation', 'Security', 'CryptoKit'
   

@@ -1,6 +1,5 @@
 import CryptoKit
 import Foundation
-import JOSESwift
 
 @testable import DynamicPinning
 
@@ -43,27 +42,16 @@ final class JWSTestHelper {
         privateKey: P256.Signing.PrivateKey,
         kid: String? = nil
     ) throws -> String {
-        // Encode payload to JSON
-        let payloadData = try JSONSerialization.data(withJSONObject: payload)
-        let jwsPayload = Payload(payloadData)
-        
-        // Create header
-        var header = JWSHeader(algorithm: .ES256)
+        var header: [String: Any] = ["alg": "ES256", "typ": "JWT"]
         if let kid = kid {
-            header.kid = kid
+            header["kid"] = kid
         }
         
-        // Convert P256.Signing.PrivateKey to SecKey for JOSESwift
-        let secKey = try convertPrivateKeyToSecKey(privateKey)
-        
-        // Create signer
-        guard let signer = Signer(signingAlgorithm: .ES256, key: secKey) else {
-            throw JWSError.signerCreationFailed
-        }
-        
-        // Sign
-        let jws = try JWS(header: header, payload: jwsPayload, signer: signer)
-        return jws.compactSerializedString
+        let headerData = try JSONSerialization.data(withJSONObject: header, options: [.sortedKeys])
+        let payloadData = try JSONSerialization.data(withJSONObject: payload)
+        let signingInput = base64URL(headerData) + "." + base64URL(payloadData)
+        let signature = try privateKey.signature(for: Data(signingInput.utf8))
+        return signingInput + "." + base64URL(signature.rawRepresentation)
     }
     
     /// Create a valid fingerprint payload for testing
@@ -119,31 +107,12 @@ final class JWSTestHelper {
         return try signJWS(payload: payload, privateKey: privateKey, kid: kid)
     }
     
-    /// Convert P256.Signing.PrivateKey to SecKey for JOSESwift
-    private static func convertPrivateKeyToSecKey(_ privateKey: P256.Signing.PrivateKey) throws -> SecKey {
-        // Use x963 representation (uncompressed point)
-        let x963Data = privateKey.x963Representation
-        
-        var error: Unmanaged<CFError>?
-        let attributes: [String: Any] = [
-            kSecAttrKeyType as String: kSecAttrKeyTypeECSECPrimeRandom,
-            kSecAttrKeyClass as String: kSecAttrKeyClassPrivate,
-            kSecAttrKeySizeInBits as String: 256
-        ]
-        
-        guard let secKey = SecKeyCreateWithData(x963Data as CFData, attributes as CFDictionary, &error) else {
-            if let error = error?.takeRetainedValue() {
-                throw JWSError.keyConversionFailed(error as Error)
-            }
-            throw JWSError.keyConversionFailed(nil)
-        }
-        
-        return secKey
-    }
-    
-    enum JWSError: Error {
-        case signerCreationFailed
-        case keyConversionFailed(Error?)
+    /// Base64URL encoding without padding, as required by JWS compact serialization.
+    private static func base64URL(_ data: Data) -> String {
+        return data.base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
     }
 }
 

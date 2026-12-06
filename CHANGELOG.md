@@ -8,10 +8,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Planned
-- Add support for certificate transparency logs
-- Implement pin rotation strategies
-- Add performance metrics collection
-- Support for custom validation policies
+- Certificate transparency log checks
+- Performance metrics collection
+- Custom validation policies
+
+## [0.3.0] - 2026-12-06
+
+### Changed
+- 🔐 **Zero dependencies**: JWS parsing and ES256 verification now use CryptoKit directly; JOSESwift and TrustKit are gone from the package and podspec.
+- 🔑 **Multi-key trust anchors**: `initialize(signingPublicKeys:)` selects the key by JWS `kid` (first 8 hex of `SHA-256(SPKI DER)`) and falls back to trying the set.
+- 🛡️ **Signed pinsets at rest**: the Keychain stores the signed JWS, re-verified on every load; a tampered entry is dropped.
+- ⏪ **Anti-rollback**: a pinset whose `iat` is older than the last verified one is rejected per domain.
+- 🧪 **E2E coverage**: `make e2e-build` boots the server and runs the live pin/rotation/fallback suite.
+
+### Deprecated
+- `includeBackupPins` is a no-op kept for source compatibility.
 
 ## [0.2.0] - 2024-10-17
 
